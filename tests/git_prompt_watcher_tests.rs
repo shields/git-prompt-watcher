@@ -1386,6 +1386,60 @@ async fn test_watcher_cleanup_on_exit() -> Result<()> {
     Ok(())
 }
 
+/// The markers are split by quotes on the command line so that the terminal's
+/// echo of the input cannot match them.
+fn shell_value(session: &mut OsSession, expr: &str) -> Result<String> {
+    session.send_line(format!("print -r -- \"@@V\"\"@@{expr}@@E\"\"@@\""))?;
+    let output = session.expect(Regex(r"@@V@@(.*?)@@E@@"))?;
+    let captured = output
+        .get(1)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .context("Shell value marker had no capture")?;
+    session.expect(Regex(SHELL_PROMPT))?;
+    Ok(captured)
+}
+
+#[tokio::test]
+async fn test_watcher_restart_runs_no_exit_hooks_in_reader() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let log = ctx.temp_dir.path().join("exit-hooks.log");
+    let prelude = format!(
+        "_gpw_test_exit_hook() {{ print -r -- \"hook subshell=$ZSH_SUBSHELL\" >> \"{0}\" }}\n\
+         zshexit_functions+=(_gpw_test_exit_hook)\n\
+         zshexit() {{ print -r -- \"zshexit subshell=$ZSH_SUBSHELL\" >> \"{0}\" }}\n",
+        log.display()
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    let shell = shell_pid(&mut child)?;
+    let watcher_pid = wait_for_fswatch_to_start(&mut child).await?;
+    let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
+
+    signal::kill(shell, Signal::SIGUSR2)?;
+    wait_for_shell_exit(Pid::from_raw(reader))
+        .await
+        .context("Old reader should exit when the watcher restarts")?;
+    wait_for_process_termination(watcher_pid).await?;
+
+    assert!(
+        !log.exists(),
+        "Exit hooks ran in a subshell: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    let new_watcher = wait_for_fswatch_to_start(&mut child).await?;
+    assert_ne!(new_watcher, watcher_pid, "Watcher should have restarted");
+
+    child.send_line("exit")?;
+    child.expect(expectrl::Eof)?;
+    assert_eq!(
+        fs::read_to_string(&log)?,
+        "zshexit subshell=0\nhook subshell=0\n",
+        "Exit hooks should run once, in the shell itself"
+    );
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_watcher_killed_when_shell_is_hung_up() -> Result<()> {
     let ctx = TestContext::new()?;
