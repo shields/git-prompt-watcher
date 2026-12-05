@@ -503,18 +503,48 @@ fn start_foreground_job(session: &mut OsSession) -> Result<Pid> {
     Ok(Pid::from_raw(pid))
 }
 
-/// Waits for a process to stop running. A process this test suite spawned stays
-/// visible as a zombie until it is reaped, which counts as exited here.
+/// Reads what the shell has written so far, keeping it for later expects. After
+/// accepting a line or running a widget, zsh sets terminal modes with
+/// TCSADRAIN, which on macOS blocks until that output has been read, so a test
+/// waiting on anything but the terminal must keep reading it.
+fn read_pending_output(session: &mut OsSession) -> Result<()> {
+    match session.is_matched(expectrl::Eof) {
+        Ok(_) | Err(expectrl::Error::Eof) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A process this test suite spawned stays visible as a zombie until it is
+/// reaped, which counts as exited here.
+fn has_exited(system: &mut System, pid: Pid) -> Result<bool> {
+    let pid = sysinfo::Pid::from(usize::try_from(pid.as_raw()).context("PID was negative")?);
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    Ok(system
+        .process(pid)
+        .is_none_or(|process| process.status() == sysinfo::ProcessStatus::Zombie))
+}
+
 async fn wait_for_shell_exit(pid: Pid) -> Result<()> {
-    let pid = sysinfo::Pid::from(usize::try_from(pid.as_raw()).context("Shell PID was negative")?);
     let start = tokio::time::Instant::now();
     let mut system = System::new().context("Failed to initialize process monitoring")?;
     while start.elapsed() < PROCESS_POLL_TIMEOUT {
-        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-        match system.process(pid) {
-            None => return Ok(()),
-            Some(process) if process.status() == sysinfo::ProcessStatus::Zombie => return Ok(()),
-            Some(_) => {}
+        if has_exited(&mut system, pid)? {
+            return Ok(());
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    Err(anyhow!("Shell {pid} did not exit within timeout"))
+}
+
+/// Like `wait_for_shell_exit`, for a shell that has to run what the test sent
+/// it before it exits.
+async fn wait_for_shell_exit_reading(session: &mut OsSession, pid: Pid) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    let mut system = System::new().context("Failed to initialize process monitoring")?;
+    while start.elapsed() < PROCESS_POLL_TIMEOUT {
+        read_pending_output(session)?;
+        if has_exited(&mut system, pid)? {
+            return Ok(());
         }
         sleep(POLL_INTERVAL).await;
     }
@@ -1500,7 +1530,7 @@ async fn test_watcher_reaped_when_shell_dies_while_stopping_it() -> Result<()> {
     let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
 
     child.send_line("functions[_gpw_kill_if_child]+=$'\\nkill -KILL $$'; _stop_git_watcher")?;
-    wait_for_shell_exit(shell).await?;
+    wait_for_shell_exit_reading(&mut child, shell).await?;
 
     // Where nothing reaps orphans, as under Docker's PID 1, a killed fswatch
     // stays a zombie, which counts as stopped here.
@@ -1637,12 +1667,8 @@ fn run_quietly(session: &mut OsSession, command: &str) -> Result<()> {
 }
 
 fn process_running(pid: Pid) -> Result<bool> {
-    let pid = sysinfo::Pid::from(usize::try_from(pid.as_raw()).context("PID was negative")?);
     let mut system = System::new().context("Failed to initialize process monitoring")?;
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    Ok(system
-        .process(pid)
-        .is_some_and(|process| process.status() != sysinfo::ProcessStatus::Zombie))
+    Ok(!has_exited(&mut system, pid)?)
 }
 
 #[tokio::test]
@@ -2452,11 +2478,12 @@ fn gh_calls(ctx: &TestContext) -> Result<Vec<String>> {
     }
 }
 
-async fn wait_for_gh_event(ctx: &TestContext, event: &str) -> Result<Pid> {
+async fn wait_for_gh_event(ctx: &TestContext, session: &mut OsSession, event: &str) -> Result<Pid> {
     let log = ctx.temp_dir.path().join("gh-events.log");
     let prefix = format!("{event} ");
     let start = tokio::time::Instant::now();
     while start.elapsed() < PROCESS_POLL_TIMEOUT {
+        read_pending_output(session)?;
         if let Ok(contents) = fs::read_to_string(&log)
             && let Some(pid) = contents.lines().find_map(|line| line.strip_prefix(&prefix))
         {
@@ -3030,7 +3057,7 @@ async fn test_pending_archived_lookup_killed_when_disabled_at_runtime() -> Resul
     let repo = ctx.create_test_repo()?;
     set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
     let mut child = archived_child(&ctx, None, false)?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
 
     run_quietly(
         &mut child,
@@ -3051,7 +3078,7 @@ async fn test_slow_archived_lookup_does_not_block_prompt() -> Result<()> {
 
     // The first prompt arrives while gh is still blocked.
     let mut child = archived_child(&ctx, None, false)?;
-    wait_for_gh_event(&ctx, "start").await?;
+    wait_for_gh_event(&ctx, &mut child, "start").await?;
     assert_eq!(shell_value(&mut child, "responsive")?, "responsive");
     let state = archived_state(&mut child, &mut String::new())?;
     assert_eq!(state.status, "pending");
@@ -3076,7 +3103,7 @@ async fn test_superseded_archived_lookup_is_killed() -> Result<()> {
     fs::create_dir_all(&outside)?;
 
     let mut child = archived_child(&ctx, None, false)?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
 
     change_directory(&mut child, &outside)?;
     wait_for_shell_exit(gh)
@@ -3102,7 +3129,7 @@ async fn test_archived_lookup_killed_on_shell_exit() -> Result<()> {
          until [[ -s $GPW_TEMP_DIR/gh-events.log ]]; do sleep 0.01; done; exit",
         ctx.test_repo_path.display()
     ))?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
     child.expect(expectrl::Eof)?;
     wait_for_shell_exit(gh)
         .await
@@ -3123,7 +3150,7 @@ async fn test_late_archived_result_is_discarded() -> Result<()> {
     set_remote(&other, "origin", "https://github.com/acme/archived.git")?;
 
     let mut child = archived_child(&ctx, None, false)?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
 
     change_directory(&mut child, &other_path)?;
     wait_for_archived_status(&mut child, "archived").await?;
@@ -3131,7 +3158,7 @@ async fn test_late_archived_result_is_discarded() -> Result<()> {
     // The stubborn lookup survived SIGTERM and now answers "true" for the
     // repository the shell has left.
     release_gh(&ctx)?;
-    wait_for_gh_event(&ctx, "answering").await?;
+    wait_for_gh_event(&ctx, &mut child, "answering").await?;
     wait_for_shell_exit(gh).await?;
 
     let state = archived_state(&mut child, &mut String::new())?;
@@ -3150,7 +3177,7 @@ async fn test_watcher_restart_keeps_archived_lookup() -> Result<()> {
 
     let mut child = archived_child(&ctx, None, false)?;
     let shell = shell_pid(&mut child)?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
     wait_for_lookup_pid(&mut child).await?;
 
     let mut watcher = wait_for_fswatch_to_start(&mut child).await?;
@@ -3373,7 +3400,7 @@ async fn test_resourcing_plugin_cancels_archived_lookup() -> Result<()> {
     set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
 
     let mut child = archived_child(&ctx, None, false)?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
     wait_for_lookup_pid(&mut child).await?;
 
     run_quietly(&mut child, "source \"$GPW_PLUGIN_PATH\"")?;
@@ -3400,7 +3427,7 @@ async fn test_subshell_cd_leaves_lookup_and_watcher_alone() -> Result<()> {
     fs::create_dir_all(&outside)?;
 
     let mut child = archived_child(&ctx, None, false)?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
     wait_for_lookup_pid(&mut child).await?;
     let watcher = wait_for_fswatch_to_start(&mut child).await?;
     let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
@@ -3535,7 +3562,7 @@ async fn test_archived_lookup_starts_after_cd_from_widget() -> Result<()> {
     let mut child = ctx.get_zsh_child_with(Some(&outside), false, &[], &prelude)?;
 
     child.send("\x1d")?;
-    wait_for_gh_event(&ctx, "start").await?;
+    wait_for_gh_event(&ctx, &mut child, "start").await?;
     release_gh(&ctx)?;
     let state = wait_for_archived_status(&mut child, "archived").await?;
     assert_eq!(state.var.as_deref(), Some("origin"));
@@ -3556,7 +3583,7 @@ async fn test_stopping_an_exited_lookup_never_runs_the_users_zerr_trap() -> Resu
         log.display()
     );
     let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
-    wait_for_gh_event(&ctx, "start").await?;
+    wait_for_gh_event(&ctx, &mut child, "start").await?;
     wait_for_lookup_pid(&mut child).await?;
 
     run_quietly(
@@ -3565,7 +3592,7 @@ async fn test_stopping_an_exited_lookup_never_runs_the_users_zerr_trap() -> Resu
          _gpw_ppid_of() { _gpw_test_ppid_of \"$@\"; : > \"$GPW_TEMP_DIR/gh-release\"; sleep 0.5 }",
     )?;
     run_quietly(&mut child, "_gpw_archived_cancel")?;
-    wait_for_gh_event(&ctx, "answering").await?;
+    wait_for_gh_event(&ctx, &mut child, "answering").await?;
 
     assert!(
         !log.exists(),
