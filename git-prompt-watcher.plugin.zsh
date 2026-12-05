@@ -513,7 +513,9 @@ _gpw_archived_poll() {
     fi
     local head="" sig file
     local -A meta
-    { head=$(<$git_dir/HEAD) } 2>/dev/null
+    # A repository deleted under the shell has no HEAD, and the failed read
+    # would run the user's ZERR trap at every prompt.
+    { head=$(<$git_dir/HEAD) } 2>/dev/null || :
     [[ $head == 'ref: '* ]] || head=detached
     sig=$head
     for file in $_gpw_archived_files; do
