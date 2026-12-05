@@ -1533,7 +1533,19 @@ async fn test_watcher_reaped_when_shell_dies_while_stopping_it() -> Result<()> {
     let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
 
     child.send_line("functions[_gpw_kill_if_child]+=$'\\nkill -KILL $$'; _stop_git_watcher")?;
-    let r = wait_for_shell_exit(shell).await;
+    let pid = sysinfo::Pid::from(usize::try_from(shell.as_raw())?);
+    let start = tokio::time::Instant::now();
+    let mut system = System::new().context("sysinfo")?;
+    let mut r = Err(anyhow!("Shell {shell} did not exit (pumping)"));
+    while start.elapsed() < PROCESS_POLL_TIMEOUT {
+        pump(&mut child);
+        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        if system.process(pid).is_none_or(|p| p.status() == sysinfo::ProcessStatus::Zombie) {
+            r = Ok(());
+            break;
+        }
+        sleep(POLL_INTERVAL).await;
+    }
     if r.is_err() {
         debug_dump(&ctx, &mut child, "reaped: shell exit");
     }
@@ -2479,6 +2491,30 @@ fn gh_calls(ctx: &TestContext) -> Result<Vec<String>> {
     }
 }
 
+fn pump(session: &mut OsSession) {
+    let _ = session.is_matched(expectrl::Eof);
+}
+
+async fn wait_for_gh_event_pumping(
+    ctx: &TestContext,
+    session: &mut OsSession,
+    event: &str,
+) -> Result<Pid> {
+    let log = ctx.temp_dir.path().join("gh-events.log");
+    let prefix = format!("{event} ");
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < PROCESS_POLL_TIMEOUT {
+        pump(session);
+        if let Ok(contents) = fs::read_to_string(&log)
+            && let Some(pid) = contents.lines().find_map(|line| line.strip_prefix(&prefix))
+        {
+            return Ok(Pid::from_raw(pid.parse()?));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    Err(anyhow!("gh stub never logged {event:?}"))
+}
+
 async fn wait_for_gh_event(ctx: &TestContext, event: &str) -> Result<Pid> {
     let log = ctx.temp_dir.path().join("gh-events.log");
     let prefix = format!("{event} ");
@@ -3129,7 +3165,7 @@ async fn test_archived_lookup_killed_on_shell_exit() -> Result<()> {
          until [[ -s $GPW_TEMP_DIR/gh-events.log ]]; do sleep 0.01; done; exit",
         ctx.test_repo_path.display()
     ))?;
-    let r = wait_for_gh_event(&ctx, "start").await;
+    let r = wait_for_gh_event_pumping(&ctx, &mut child, "start").await;
     if r.is_err() {
         debug_dump(&ctx, &mut child, "killed_on_exit: start");
     }
@@ -3566,7 +3602,7 @@ async fn test_archived_lookup_starts_after_cd_from_widget() -> Result<()> {
     let mut child = ctx.get_zsh_child_with(Some(&outside), false, &[], &prelude)?;
 
     child.send("\x1d")?;
-    let r = wait_for_gh_event(&ctx, "start").await;
+    let r = wait_for_gh_event_pumping(&ctx, &mut child, "start").await;
     if r.is_err() {
         debug_dump(&ctx, &mut child, "widget: start");
         eprintln!("STATE {:?}", shell_value(&mut child, "gd=$_git_prompt_current_git_dir st=$_gpw_archived_status gen=$_gpw_archived_generation fd=$_gpw_archived_fd files=$_gpw_archived_files gh=$+commands[gh] zle=$options[zle]"));
