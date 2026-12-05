@@ -390,23 +390,32 @@ fn is_fswatch_running(pid: u32) -> bool {
         .is_some_and(|p| p.name().to_string_lossy().contains("fswatch"))
 }
 
+/// Linux names a process after the program it executes before it publishes the
+/// program's arguments, so a process that `is_fswatch_running` has just found can
+/// still show an empty command line.
 fn watched_paths(pid: u32) -> Result<Vec<PathBuf>> {
     let pid = sysinfo::Pid::from(pid as usize);
     let mut sys = System::new().context("Failed to initialize process monitoring")?;
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[pid]),
-        true,
-        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
-    );
-    let process = sys
-        .process(pid)
-        .context("Watcher process exited before its watch paths could be read")?;
-    let args = process.cmd();
-    let separator = args
-        .iter()
-        .position(|arg| arg == "--")
-        .context("Watcher command has no path separator")?;
-    Ok(args[separator + 1..].iter().map(PathBuf::from).collect())
+    let start = std::time::Instant::now();
+    loop {
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+        );
+        let process = sys
+            .process(pid)
+            .context("Watcher process exited before its watch paths could be read")?;
+        let args = process.cmd();
+        if let Some(separator) = args.iter().position(|arg| arg == "--") {
+            return Ok(args[separator + 1..].iter().map(PathBuf::from).collect());
+        }
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "Watcher command has no path separator: {args:?}"
+        );
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 fn add_local_submodule(parent: &Repository, source: &Path, path: &str) -> Result<Repository> {
@@ -1575,6 +1584,22 @@ fn change_directory(session: &mut OsSession, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_quietly(session: &mut OsSession, command: &str) -> Result<()> {
+    session.send_line(command)?;
+    session.expect(Regex(PROMPT_MARKER))?;
+    session.expect(Regex(SHELL_PROMPT))?;
+    Ok(())
+}
+
+fn process_running(pid: Pid) -> Result<bool> {
+    let pid = sysinfo::Pid::from(usize::try_from(pid.as_raw()).context("PID was negative")?);
+    let mut system = System::new().context("Failed to initialize process monitoring")?;
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    Ok(system
+        .process(pid)
+        .is_some_and(|process| process.status() != sysinfo::ProcessStatus::Zombie))
+}
+
 #[tokio::test]
 async fn test_no_git_fork_outside_repository() -> Result<()> {
     let ctx = TestContext::new()?;
@@ -2206,5 +2231,78 @@ async fn test_prompt_updates_on_branch_switch_with_starship() -> Result<()> {
     wait_for_prompt_change(&mut child, r"on main .*test>", "main branch prompt update").await?;
     assert!(is_fswatch_running(watcher_pid));
 
+    Ok(())
+}
+
+/// An `exit` in a subshell runs the shell's exit hooks there, and `$$` is still
+/// the shell's own PID, so the plugin's hook must recognize a subshell itself.
+#[tokio::test]
+async fn test_exit_in_subshell_leaves_watcher_running() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let watcher_pid = wait_for_fswatch_to_start(&mut child).await?;
+    let watcher = Pid::from_raw(i32::try_from(watcher_pid)?);
+    let reader = Pid::from_raw(shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?);
+
+    run_quietly(&mut child, "( exit )")?;
+
+    assert!(
+        process_running(watcher)?,
+        "An exit in a subshell stopped the shell's watcher"
+    );
+    assert!(
+        process_running(reader)?,
+        "An exit in a subshell stopped the shell's reader"
+    );
+
+    child.send_line("exit")?;
+    child.expect(expectrl::Eof)?;
+    wait_for_process_termination(watcher_pid).await?;
+    wait_for_shell_exit(reader)
+        .await
+        .context("Reader should exit with its shell")?;
+
+    Ok(())
+}
+
+/// A failed mktemp must end the setup. Going on with empty paths would make a
+/// root shell create a FIFO at /pipe.
+#[tokio::test]
+async fn test_watcher_not_started_when_temporary_files_cannot_be_created() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let log = ctx.temp_dir.path().join("mkfifo.log");
+    let prelude = format!(
+        "export TMPDIR='{}'\nmkfifo() {{ print -r -- \"$*\" >> '{}'; return 1 }}\n",
+        ctx.temp_dir.path().join("missing").display(),
+        log.display()
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    assert_eq!(shell_value(&mut child, "$_git_prompt_watcher_pid")?, "");
+    assert!(
+        !log.exists(),
+        "The setup went on without temporary files: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_command_substitution_cd_into_repository_returns() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let other_path = ctx.temp_dir.path().join("other_repo");
+    Repository::init(&other_path)?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+
+    let mut child = ctx.get_zsh_child(Some(&outside), false)?;
+    run_quietly(
+        &mut child,
+        &format!("x=$(cd '{}' && print hi)", other_path.display()),
+    )?;
+    assert_eq!(shell_value(&mut child, "$x")?, "hi");
     Ok(())
 }

@@ -78,8 +78,11 @@ _start_git_watcher() {
     # Only start a watcher inside a git repository.
     [[ -n "$git_dir" ]] || return 0
 
-    # Create temporary filter file for fswatch exclude patterns
-    local filter_file=$(mktemp -t gpw-filter.XXXXXX) || return 1
+    # Create temporary filter file for fswatch exclude patterns. The assignment
+    # follows the declaration because local's own status would hide a failed
+    # mktemp from the || here and for pipe_dir.
+    local filter_file
+    filter_file=$(mktemp -t gpw-filter.XXXXXX) || return 1
 
     # Add basic exclude patterns to filter file
     {
@@ -128,7 +131,8 @@ _start_git_watcher() {
     # Create the named pipe inside a private mktemp directory rather than
     # via `mktemp -u`, whose predictable name allows a symlink/TOCTOU
     # attack in the shared temp dir.
-    local pipe_dir=$(mktemp -d -t gpw-pipe.XXXXXX) || { rm -f "$filter_file"; return 1; }
+    local pipe_dir
+    pipe_dir=$(mktemp -d -t gpw-pipe.XXXXXX) || { rm -f "$filter_file"; return 1; }
     local pipe_file="$pipe_dir/pipe"
     mkfifo "$pipe_file" || { rm -rf "$pipe_dir"; rm -f "$filter_file"; return 1; }
 
@@ -262,6 +266,9 @@ _gpw_repo_possible() {
 }
 
 _check_git_repo_change() {
+    # zsh runs chpwd hooks for a cd in a subshell too, where $$ is still the
+    # shell's PID, so the hook would stop the shell's own watcher.
+    (( ZSH_SUBSHELL )) && return 0
     local current_git_dir=""
     if _gpw_repo_possible; then
         current_git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null)
