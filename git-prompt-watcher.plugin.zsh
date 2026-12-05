@@ -22,6 +22,15 @@ _git_prompt_current_git_dir=""
 _git_prompt_focused=1
 _git_prompt_redraw_pending=0
 _git_prompt_focus_reporting=0
+# Sourcing the plugin again must not orphan a lookup started by the last copy.
+(( $+functions[_gpw_archived_cancel] )) && _gpw_archived_cancel
+typeset -g _gpw_archived_fd="" _gpw_archived_pid="" _gpw_archived_status=""
+typeset -g _gpw_archived_sig=""
+typeset -gi _gpw_archived_generation=0
+typeset -ga _gpw_archived_lines=() _gpw_archived_files=()
+typeset -gA _gpw_archived_cache=()
+# A shell started from one whose repository was archived inherits the export.
+unset GIT_PROMPT_WATCHER_ARCHIVED
 
 # Print the parent PID of pid, or nothing if it cannot be determined. Reads from
 # /proc on Linux (no fork, and works without procps) and falls back to ps
@@ -50,7 +59,9 @@ _gpw_kill_if_child() {
     local pid=$1 sig=${2:-KILL}
     [[ -n "$pid" ]] || return 0
     local ppid="$(_gpw_ppid_of "$pid")"
-    [[ -z "$ppid" || "$ppid" == "$$" ]] && kill -"$sig" "$pid" 2>/dev/null
+    # A process that has already exited is not an error, and a failing last
+    # statement would run the user's ZERR trap.
+    [[ -z "$ppid" || "$ppid" == "$$" ]] && kill -"$sig" "$pid" 2>/dev/null || :
 }
 
 _start_git_watcher() {
@@ -267,7 +278,7 @@ _gpw_repo_possible() {
 
 _check_git_repo_change() {
     # zsh runs chpwd hooks for a cd in a subshell too, where $$ is still the
-    # shell's PID, so the hook would stop the shell's own watcher.
+    # shell's PID, so the hook would stop the shell's own watcher and lookup.
     (( ZSH_SUBSHELL )) && return 0
     local current_git_dir=""
     if _gpw_repo_possible; then
@@ -277,12 +288,241 @@ _check_git_repo_change() {
     # Only restart watcher if git directory changed
     if [[ "$current_git_dir" != "$_git_prompt_current_git_dir" ]]; then
         _git_prompt_current_git_dir="$current_git_dir"
+        # Before the watcher starts, so that its processes do not inherit the
+        # lookup's pipe.
+        _gpw_archived_reset
+        local result=0
         if [[ -n "$current_git_dir" ]]; then
-            _start_git_watcher
+            _start_git_watcher || result=$?
         else
-            _stop_git_watcher
+            _stop_git_watcher || result=$?
         fi
+        # No precmd follows a cd from a widget, or loading from a zle task.
+        if [[ -o zle ]] && zle; then
+            _gpw_archived_poll
+        fi
+        return $result
     fi
+}
+
+# Archived-remote lookup. The check runs in a process substitution watched with
+# zle -F, so it never delays a prompt, and closing the pipe makes a superseded
+# result undeliverable.
+
+# The final character checks are what keep anything but a plain owner/repo out
+# of the gh API path.
+_gpw_github_slug() {
+    emulate -L zsh -o extended_glob
+    local url=$1 owner repo
+    if [[ $url == (#b)(#i)(https|http|ssh|git+ssh|ssh+git|git)://([^/@#?]#@|)(ssh.|)github.com(:<->|)/([^/]##)/([^/]##)(/|) ]]; then
+        owner=$match[5] repo=$match[6]
+    elif [[ $url == (#b)([^/@#?:]#@|)(#i)github.com(#I):(/|)([^/]##)/([^/]##)(/|) ]]; then
+        owner=$match[3] repo=$match[4]
+    else
+        return 1
+    fi
+    repo=${repo%.git}
+    [[ $owner == [A-Za-z0-9_.-]## && $repo == [A-Za-z0-9_.-]## &&
+       $owner != (.|..) && $repo != (.|..) ]] || return 1
+    REPLY=$owner/$repo
+}
+
+# Runs in the subshell. It prints its PID, then "remote owner/repo" or "-" when
+# there is nothing to look up, then the answer. It must not call exit, which in
+# a subshell runs the shell's exit hooks; every path returns or execs.
+_gpw_archived_job() {
+    emulate -L zsh -o extended_glob
+    # $! is not set for a process substitution, so the job reports its own PID.
+    if zmodload zsh/system 2>/dev/null; then
+        print -r -- $sysparams[pid]
+    else
+        print
+    fi
+    local ref remote="" url
+    # command, so that git and gh functions in the user's shell are not run here.
+    ref=$(command git symbolic-ref -q HEAD 2>/dev/null)
+    if [[ $ref == refs/heads/* ]]; then
+        remote=$(command git config --get "branch.${ref#refs/heads/}.remote" 2>/dev/null)
+    fi
+    [[ -z $remote || $remote == . ]] && remote=origin
+    if [[ $remote != [A-Za-z0-9][A-Za-z0-9._/-]# ]] ||
+        ! url=$(command git remote get-url "$remote" 2>/dev/null) ||
+        ! _gpw_github_slug "$url"; then
+        print -r -- -
+        return 0
+    fi
+    # The lowercase form only keys the cache: ${(L)} follows the locale, and in a
+    # Turkish one an I becomes a dotless i that GitHub does not resolve.
+    local name=$REPLY slug=${(L)REPLY}
+    print -r -- "$remote $slug"
+    if (( $+_gpw_archived_cache[$slug] )); then
+        print -r -- $_gpw_archived_cache[$slug]
+        return 0
+    fi
+    export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_SPINNER_DISABLED=1
+    unset GH_FORCE_TTY CLICOLOR_FORCE GH_DEBUG DEBUG
+    exec command gh api --hostname github.com "repos/$name" --jq .archived
+}
+
+# Without MONITOR the job leads no process group, hence the fallback; the child
+# check guards against a recycled PID.
+_gpw_archived_kill() {
+    local pid=$_gpw_archived_pid
+    [[ $pid == <-> && "$(_gpw_ppid_of "$pid")" == "$$" ]] || return 0
+    # The job can exit between the check and the kill, and a failing last
+    # statement would run the user's ZERR trap.
+    kill -TERM -- -$pid 2>/dev/null || kill -TERM $pid 2>/dev/null || :
+}
+
+# The handler reads the job's PID only while zle waits for input, so take it
+# from the pipe, without blocking, when stopping the job before then.
+_gpw_archived_take_pid() {
+    emulate -L zsh
+    local line
+    [[ -n $_gpw_archived_fd && -z $_gpw_archived_pid ]] && (( ! $#_gpw_archived_lines )) ||
+        return 0
+    if IFS= read -t 0 -r -u $_gpw_archived_fd line; then
+        _gpw_archived_lines+=("$line")
+        [[ $line == <-> ]] && _gpw_archived_pid=$line
+    fi
+    return 0
+}
+
+_gpw_archived_cancel() {
+    emulate -L zsh
+    local fd=$_gpw_archived_fd
+    _gpw_archived_take_pid
+    if [[ -n $fd ]]; then
+        zle -F $fd 2>/dev/null
+        exec {fd}<&-
+    fi
+    _gpw_archived_kill
+    _gpw_archived_fd="" _gpw_archived_pid=""
+    _gpw_archived_lines=()
+}
+
+_gpw_archived_spawn() {
+    emulate -L zsh
+    _gpw_archived_cancel
+    (( ++_gpw_archived_generation ))
+    _gpw_archived_status=pending
+    if ! exec {_gpw_archived_fd}< <(_gpw_archived_job </dev/null 2>/dev/null); then
+        _gpw_archived_fd="" _gpw_archived_status=unknown
+        unset GIT_PROMPT_WATCHER_ARCHIVED
+        return 0
+    fi
+    zle -F $_gpw_archived_fd _gpw_archived_handler
+}
+
+_gpw_archived_handler() {
+    emulate -L zsh
+    local fd=$1 line=""
+    if [[ $fd != "$_gpw_archived_fd" ]]; then
+        zle -F $fd
+        exec {fd}<&-
+        return 0
+    fi
+    if IFS= read -r line <&$fd || [[ -n $line ]]; then
+        if (( ! $#_gpw_archived_lines )) && [[ $line == <-> ]]; then
+            _gpw_archived_pid=$line
+        fi
+        _gpw_archived_lines+=("$line")
+        # The second line names the remote and repository the job asks about. The
+        # marker stays only if their cached answer reproduces it; otherwise it is
+        # stale, however long gh takes.
+        if (( $#_gpw_archived_lines == 2 )) && [[ -n ${GIT_PROMPT_WATCHER_ARCHIVED-} ]] &&
+            ! [[ ${line%% *} == "$GIT_PROMPT_WATCHER_ARCHIVED" &&
+                 ${_gpw_archived_cache[${line#* }]-} == true ]]; then
+            unset GIT_PROMPT_WATCHER_ARCHIVED
+            kill -USR1 $$
+        fi
+        return 0
+    fi
+    zle -F $fd
+    exec {fd}<&-
+    _gpw_archived_fd="" _gpw_archived_pid=""
+    _gpw_archived_finish
+}
+
+_gpw_archived_finish() {
+    emulate -L zsh
+    local target=${_gpw_archived_lines[2]-} answer=${_gpw_archived_lines[3]-}
+    local remote=${target%% *} slug=${target#* }
+    local old=${GIT_PROMPT_WATCHER_ARCHIVED-}
+    _gpw_archived_lines=()
+    if [[ -z $target ]]; then
+        _gpw_archived_status=unknown
+    elif [[ $target == - ]]; then
+        _gpw_archived_status=none
+    elif [[ $answer == (true|false) ]]; then
+        _gpw_archived_cache[$slug]=$answer
+        if [[ $answer == true ]]; then
+            _gpw_archived_status=archived
+        else
+            _gpw_archived_status=active
+        fi
+    else
+        _gpw_archived_status=unknown
+    fi
+    if [[ $_gpw_archived_status == archived ]]; then
+        export GIT_PROMPT_WATCHER_ARCHIVED=$remote
+    else
+        unset GIT_PROMPT_WATCHER_ARCHIVED
+    fi
+    # Redraw through TRAPUSR1: a zle -F handler sees no WIDGET, so calling
+    # _safe_reset_prompt here would bypass its completion and search guard.
+    [[ ${GIT_PROMPT_WATCHER_ARCHIVED-} != "$old" ]] && kill -USR1 $$
+    return 0
+}
+
+_gpw_archived_reset() {
+    emulate -L zsh
+    _gpw_archived_cancel
+    _gpw_archived_cache=()
+    _gpw_archived_files=()
+    _gpw_archived_sig="" _gpw_archived_status=""
+    unset GIT_PROMPT_WATCHER_ARCHIVED
+    local git_dir=$_git_prompt_current_git_dir common=""
+    [[ -n $git_dir ]] || return 0
+    # Only a linked worktree has a commondir, and a failing statement would run
+    # the user's ZERR trap.
+    [[ -r $git_dir/commondir ]] && { common=$(<$git_dir/commondir) } 2>/dev/null
+    if [[ -z $common ]]; then
+        common=$git_dir
+    elif [[ $common != /* ]]; then
+        common=$git_dir/$common
+    fi
+    _gpw_archived_files=("$common/config" "$git_dir/config.worktree" "$git_dir/reftable/tables.list")
+}
+
+# The signature holds the configuration files' metadata, never their contents,
+# which can include credentials that would then show in `set` output.
+_gpw_archived_poll() {
+    emulate -L zsh
+    local git_dir=$_git_prompt_current_git_dir
+    [[ -n $git_dir && -o zle ]] || return 0
+    if ! zstyle -t ':git-prompt-watcher:archived' enabled || (( ! $+commands[gh] )) ||
+        ! { (( $+builtins[zstat] )) || zmodload -F zsh/stat b:zstat 2>/dev/null }; then
+        [[ -n $_gpw_archived_fd ]] && _gpw_archived_cancel
+        unset GIT_PROMPT_WATCHER_ARCHIVED
+        _gpw_archived_sig="" _gpw_archived_status=off
+        return 0
+    fi
+    local head="" sig file
+    local -A meta
+    { head=$(<$git_dir/HEAD) } 2>/dev/null
+    [[ $head == 'ref: '* ]] || head=detached
+    sig=$head
+    for file in $_gpw_archived_files; do
+        meta=()
+        # Most of these files are normally absent, and a failing statement would
+        # run the user's ZERR trap at every prompt.
+        [[ -e $file ]] && zstat -H meta -F '%s.%N' -- $file 2>/dev/null
+        sig+=$'\0'${meta[inode]-}:${meta[size]-}:${meta[mtime]-}
+    done
+    [[ $sig == "$_gpw_archived_sig" ]] && return 0
+    _gpw_archived_sig=$sig
+    _gpw_archived_spawn
 }
 
 # Safely reset prompt, avoiding interference with active zle operations
@@ -331,15 +571,22 @@ _gpw_focus_stop() {
     fi
 }
 
-# Handle SIGUSR1 to redraw prompt
-TRAPUSR1() {
-    _safe_reset_prompt
-}
+# A loader with local_traps set, as zsh-defer and emulate -L zsh leave it, would
+# discard function traps defined while this file is sourced, which leaves
+# SIGUSR1 to kill the shell.
+() {
+    setopt local_options no_local_traps
 
-# Handle SIGUSR2 to restart the watcher on demand (e.g. an external trigger)
-TRAPUSR2() {
-    _start_git_watcher
-    _safe_reset_prompt
+    # Handle SIGUSR1 to redraw prompt
+    TRAPUSR1() {
+        _safe_reset_prompt
+    }
+
+    # Handle SIGUSR2 to restart the watcher on demand (e.g. an external trigger)
+    TRAPUSR2() {
+        _start_git_watcher
+        _safe_reset_prompt
+    }
 }
 
 # Stop the watcher on shell exit, then wait for the killed fswatch to be reaped.
@@ -354,6 +601,8 @@ TRAPUSR2() {
 _git_prompt_watcher_exit() {
     (( ZSH_SUBSHELL )) && return 0
     _gpw_focus_stop
+    _gpw_archived_take_pid
+    _gpw_archived_kill
     local pid=$_git_prompt_watcher_pid
     _stop_git_watcher
     local i
@@ -386,6 +635,7 @@ fi
 
 # Check for git repo changes when changing directories
 chpwd_functions+=(_check_git_repo_change)
+precmd_functions=(${${precmd_functions-}:#_gpw_archived_poll} _gpw_archived_poll)
 
 # Initialize on shell startup
 _check_git_repo_change

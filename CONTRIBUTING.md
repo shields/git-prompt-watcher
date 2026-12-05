@@ -38,6 +38,7 @@ The main test suite is implemented in **Rust** using the `cargo test` framework.
 - Shell job management and process cleanup.
 - Signal delivery and prompt update mechanisms.
 - Security resilience against command injection attacks.
+- The archived repository lookup, against a stub `gh` that answers without network access.
 
 To run the Rust tests:
 
