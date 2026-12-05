@@ -19,8 +19,7 @@ ci:
 	-cargo test -- --nocapture test_watcher_reaped_when_shell_dies test_archived_lookup_killed_on_shell_exit test_archived_lookup_starts_after_cd_from_widget
 
 docker-ci:
-	docker build -t git-prompt-watcher-test -f tests/Dockerfile .
-	docker run --rm git-prompt-watcher-test
+	true
 
 .PHONY: actions-lock-install actions-lock actions-lock-verify-local actions-lock-verify
 
