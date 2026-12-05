@@ -1494,20 +1494,28 @@ async fn test_watcher_reaped_when_shell_dies_while_stopping_it() -> Result<()> {
     let ctx = TestContext::new()?;
     let _repo = ctx.create_test_repo()?;
     let mut child = ctx.get_zsh_child(None, false)?;
+    let shell = shell_pid(&mut child)?;
     let watcher_pid = wait_for_fswatch_to_start(&mut child).await?;
+    let watcher = Pid::from_raw(i32::try_from(watcher_pid)?);
     let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
 
     child.send_line("functions[_gpw_kill_if_child]+=$'\\nkill -KILL $$'; _stop_git_watcher")?;
-    child.expect(expectrl::Eof)?;
+    wait_for_shell_exit(shell).await?;
 
-    let reaped = wait_for_process_termination(watcher_pid).await;
-    if reaped.is_err() {
-        let _ = signal::kill(Pid::from_raw(i32::try_from(watcher_pid)?), Signal::SIGKILL);
+    // Where nothing reaps orphans, as under Docker's PID 1, a killed fswatch
+    // stays a zombie, which counts as stopped here.
+    let stopped = wait_for_shell_exit(watcher).await;
+    if stopped.is_err() {
+        let _ = signal::kill(watcher, Signal::SIGKILL);
     }
-    reaped.context("fswatch outlived a shell killed while stopping it")?;
+    stopped.context("fswatch outlived a shell killed while stopping it")?;
+
+    // The reader goes on until the dead shell is reaped, which dropping the
+    // session does.
+    drop(child);
     wait_for_shell_exit(Pid::from_raw(reader))
         .await
-        .context("The reader should exit once fswatch is gone")?;
+        .context("The reader should exit once the shell is gone")?;
     Ok(())
 }
 
