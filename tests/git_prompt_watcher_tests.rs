@@ -4,6 +4,7 @@ use git2::{Repository, Signature, Time};
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
@@ -1398,13 +1399,23 @@ async fn test_watcher_cleanup_on_exit() -> Result<()> {
 /// The markers are split by quotes on the command line so that the terminal's
 /// echo of the input cannot match them.
 fn shell_value(session: &mut OsSession, expr: &str) -> Result<String> {
+    shell_value_recording(session, expr, &mut String::new())
+}
+
+fn shell_value_recording(
+    session: &mut OsSession,
+    expr: &str,
+    transcript: &mut String,
+) -> Result<String> {
     session.send_line(format!("print -r -- \"@@V\"\"@@{expr}@@E\"\"@@\""))?;
     let output = session.expect(Regex(r"@@V@@(.*?)@@E@@"))?;
+    transcript.push_str(&String::from_utf8_lossy(output.before()));
     let captured = output
         .get(1)
         .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
         .context("Shell value marker had no capture")?;
-    session.expect(Regex(SHELL_PROMPT))?;
+    let prompt = session.expect(Regex(SHELL_PROMPT))?;
+    transcript.push_str(&String::from_utf8_lossy(prompt.before()));
     Ok(captured)
 }
 
@@ -1603,12 +1614,13 @@ fn process_running(pid: Pid) -> Result<bool> {
 #[tokio::test]
 async fn test_no_git_fork_outside_repository() -> Result<()> {
     let ctx = TestContext::new()?;
-    let _repo = ctx.create_test_repo()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
     let outside = ctx.temp_dir.path().join("non_git");
     fs::create_dir_all(&outside)?;
 
     let log = ctx.temp_dir.path().join("git-calls.log");
-    let prelude = git_logging_prelude(&log);
+    let prelude = format!("{}{}", git_logging_prelude(&log), archived_prelude(&ctx)?);
     let mut child = ctx.get_zsh_child_with(Some(&outside), false, &[], &prelude)?;
 
     assert!(
@@ -1619,6 +1631,7 @@ async fn test_no_git_fork_outside_repository() -> Result<()> {
 
     change_directory(&mut child, &ctx.test_repo_path)?;
     wait_for_fswatch_to_start(&mut child).await?;
+    wait_for_archived_status(&mut child, "archived").await?;
     let calls = fs::read_to_string(&log)?;
     assert!(
         calls.contains("rev-parse --absolute-git-dir"),
@@ -1626,11 +1639,13 @@ async fn test_no_git_fork_outside_repository() -> Result<()> {
     );
 
     change_directory(&mut child, &outside)?;
+    run_quietly(&mut child, ":")?;
     assert_eq!(
         fs::read_to_string(&log)?,
         calls,
         "Leaving the repository should not fork git"
     );
+    assert_eq!(gh_calls(&ctx)?.len(), 1, "Leaving should not run gh");
 
     Ok(())
 }
@@ -2304,5 +2319,1214 @@ async fn test_command_substitution_cd_into_repository_returns() -> Result<()> {
         &format!("x=$(cd '{}' && print hi)", other_path.display()),
     )?;
     assert_eq!(shell_value(&mut child, "$x")?, "hi");
+    Ok(())
+}
+
+/// Stands in for gh, answering for a repository by its name so that no test
+/// reaches the network. `gated` and `stubborn` (which ignores SIGTERM) wait for
+/// a release file, so a test controls when a lookup finishes.
+const GH_STUB: &str = r#"#!/bin/sh
+if [ -t 0 ]; then stdin=tty; else stdin=notty; fi
+printf '%s|%s|%s|%s|%s\n' "$$" "$*" "${GH_PROMPT_DISABLED-}" \
+    "${GH_NO_UPDATE_NOTIFIER-}" "$stdin" >> "$GPW_TEMP_DIR/gh-calls.log"
+repo=
+for arg in "$@"; do
+    case $arg in repos/*) repo=${arg#repos/} ;; esac
+done
+case $repo in
+*/archived) echo true ;;
+*/active) echo false ;;
+*/missing)
+    echo '{"message":"Not Found","status":"404"}'
+    echo 'gh: Not Found (HTTP 404)' >&2
+    exit 1
+    ;;
+*/gated | */stubborn)
+    case $repo in */stubborn) trap '' TERM ;; esac
+    echo "start $$" >> "$GPW_TEMP_DIR/gh-events.log"
+    i=0
+    while [ ! -e "$GPW_TEMP_DIR/gh-release" ] && [ "$i" -lt 400 ]; do
+        sleep 0.05
+        i=$((i + 1))
+    done
+    echo "answering $$" >> "$GPW_TEMP_DIR/gh-events.log"
+    echo true
+    ;;
+*) exit 1 ;;
+esac
+"#;
+
+const ARCHIVED_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn install_gh_stub(ctx: &TestContext) -> Result<PathBuf> {
+    let bin = ctx.temp_dir.path().join("gh-bin");
+    fs::create_dir_all(&bin)?;
+    let gh = bin.join("gh");
+    fs::write(&gh, GH_STUB)?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
+    Ok(bin)
+}
+
+/// Zsh that puts the stub ahead of any real gh, which `common_setup` and the
+/// developer's PATH may both provide, and opts in to the lookup.
+fn archived_prelude(ctx: &TestContext) -> Result<String> {
+    let bin = install_gh_stub(ctx)?;
+    Ok(format!(
+        "export PATH='{}':$PATH\nzstyle ':git-prompt-watcher:archived' enabled yes\n",
+        bin.display()
+    ))
+}
+
+fn archived_child(ctx: &TestContext, cwd: Option<&Path>, starship: bool) -> Result<OsSession> {
+    let prelude = archived_prelude(ctx)?;
+    ctx.get_zsh_child_with(cwd, starship, &[], &prelude)
+}
+
+fn set_config(repo: &Repository, key: &str, value: &str) -> Result<()> {
+    repo.config()?
+        .set_str(key, value)
+        .with_context(|| format!("Failed to set {key}"))
+}
+
+fn set_remote(repo: &Repository, name: &str, url: &str) -> Result<()> {
+    set_config(repo, &format!("remote.{name}.url"), url)
+}
+
+fn current_branch(repo: &Repository) -> Result<String> {
+    repo.head()?
+        .shorthand()
+        .map(str::to_owned)
+        .context("HEAD has no branch name")
+}
+
+fn gh_calls(ctx: &TestContext) -> Result<Vec<String>> {
+    let log = ctx.temp_dir.path().join("gh-calls.log");
+    match fs::read_to_string(&log) {
+        Ok(contents) => Ok(contents.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn wait_for_gh_event(ctx: &TestContext, event: &str) -> Result<Pid> {
+    let log = ctx.temp_dir.path().join("gh-events.log");
+    let prefix = format!("{event} ");
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < PROCESS_POLL_TIMEOUT {
+        if let Ok(contents) = fs::read_to_string(&log)
+            && let Some(pid) = contents.lines().find_map(|line| line.strip_prefix(&prefix))
+        {
+            return Ok(Pid::from_raw(pid.parse()?));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    Err(anyhow!("gh stub never logged {event:?}"))
+}
+
+async fn wait_for_lookup_pid(session: &mut OsSession) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < PROCESS_POLL_TIMEOUT {
+        if !shell_value(session, "$_gpw_archived_pid")?.is_empty() {
+            return Ok(());
+        }
+        sleep(ARCHIVED_POLL_INTERVAL).await;
+    }
+    Err(anyhow!("The shell never read the lookup's PID"))
+}
+
+fn release_gh(ctx: &TestContext) -> Result<()> {
+    fs::write(ctx.temp_dir.path().join("gh-release"), "")?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ArchivedState {
+    status: String,
+    var: Option<String>,
+    generation: u32,
+}
+
+fn archived_state(session: &mut OsSession, transcript: &mut String) -> Result<ArchivedState> {
+    let value = shell_value_recording(
+        session,
+        "$_gpw_archived_status:${GIT_PROMPT_WATCHER_ARCHIVED-<unset>}:$_gpw_archived_generation",
+        transcript,
+    )?;
+    let mut parts = value.splitn(3, ':');
+    let (Some(status), Some(var), Some(generation)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(anyhow!("Malformed archived state {value:?}"));
+    };
+    Ok(ArchivedState {
+        status: status.to_owned(),
+        var: (var != "<unset>").then(|| var.to_owned()),
+        generation: generation.parse()?,
+    })
+}
+
+/// A lookup reports `pending` until it ends, so an absent marker is never
+/// mistaken for a negative answer.
+async fn wait_for_archived(
+    session: &mut OsSession,
+    status: &str,
+    min_generation: u32,
+    transcript: &mut String,
+) -> Result<ArchivedState> {
+    let start = tokio::time::Instant::now();
+    let mut last = None;
+    while start.elapsed() < PROCESS_POLL_TIMEOUT {
+        let state = archived_state(session, transcript)?;
+        if state.status == status && state.generation >= min_generation {
+            return Ok(state);
+        }
+        last = Some(state);
+        sleep(ARCHIVED_POLL_INTERVAL).await;
+    }
+    Err(anyhow!(
+        "Archived lookup did not reach {status:?} (generation >= {min_generation}); last {last:?}"
+    ))
+}
+
+async fn wait_for_archived_status(session: &mut OsSession, status: &str) -> Result<ArchivedState> {
+    wait_for_archived(session, status, 1, &mut String::new()).await
+}
+
+/// Read through a file because a pipe would run the builtin in a subshell.
+fn fd_handlers(ctx: &TestContext, session: &mut OsSession) -> Result<String> {
+    let path = ctx.temp_dir.path().join("fd-handlers");
+    run_quietly(session, &format!("zle -F -L > '{}'", path.display()))?;
+    Ok(fs::read_to_string(path)?)
+}
+
+#[tokio::test]
+async fn test_archived_remote_sets_variable_and_starship_marker() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "git@github.com:acme/archived.git")?;
+    let branch = current_branch(&repo)?;
+
+    let mut child = archived_child(&ctx, None, true)?;
+
+    // No input: the lookup's own redraw has to bring the marker.
+    child.expect(Regex(format!("archived:origin on {branch}")))?;
+
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    let calls = gh_calls(&ctx)?;
+    assert_eq!(calls.len(), 1, "One lookup expected: {calls:?}");
+    let fields: Vec<_> = calls[0].split('|').collect();
+    assert_eq!(
+        &fields[1..],
+        &[
+            "api --hostname github.com repos/acme/archived --jq .archived",
+            "1",
+            "1",
+            "notty"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_active_remote_leaves_variable_unset() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/active.git")?;
+    let mut child = archived_child(&ctx, None, false)?;
+
+    let state = wait_for_archived_status(&mut child, "active").await?;
+    assert_eq!(state.var, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_off_by_default() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let bin = install_gh_stub(&ctx)?;
+    let prelude = format!("export PATH='{}':$PATH\n", bin.display());
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    wait_for_fswatch_to_start(&mut child).await?;
+    let state = archived_state(&mut child, &mut String::new())?;
+    assert_eq!(
+        state,
+        ArchivedState {
+            status: "off".to_owned(),
+            var: None,
+            generation: 0
+        }
+    );
+    assert_eq!(
+        gh_calls(&ctx)?,
+        Vec::<String>::new(),
+        "gh ran without the opt-in"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_follows_branch_upstream() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/active.git")?;
+    set_remote(&repo, "upstream", "https://github.com/acme/archived.git")?;
+    let head = repo.head()?.peel_to_commit()?;
+    repo.branch("feature", &head, false)?;
+    set_config(&repo, "branch.feature.remote", "upstream")?;
+    let main = current_branch(&repo)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let mut transcript = String::new();
+    let mut state = wait_for_archived(&mut child, "active", 1, &mut transcript).await?;
+
+    for (branch, status, var) in [
+        ("feature", "archived", Some("upstream")),
+        (main.as_str(), "active", None),
+        ("feature", "archived", Some("upstream")),
+    ] {
+        run_quietly(&mut child, &format!("git checkout -q {branch}"))?;
+        state =
+            wait_for_archived(&mut child, status, state.generation + 1, &mut transcript).await?;
+        assert_eq!(state.var.as_deref(), var, "On branch {branch}");
+    }
+
+    let calls = gh_calls(&ctx)?;
+    assert_eq!(
+        calls.len(),
+        2,
+        "Each repository should be asked about once per visit: {calls:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_uses_origin_on_detached_head() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    set_remote(&repo, "upstream", "https://github.com/acme/active.git")?;
+    let branch = current_branch(&repo)?;
+    set_config(&repo, &format!("branch.{branch}.remote"), "upstream")?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let state = wait_for_archived_status(&mut child, "active").await?;
+
+    run_quietly(&mut child, "git checkout -q --detach")?;
+    let state = wait_for_archived(
+        &mut child,
+        "archived",
+        state.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_follows_upstream_config_change() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/active.git")?;
+    set_remote(&repo, "upstream", "https://github.com/acme/archived.git")?;
+    let branch = current_branch(&repo)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let state = wait_for_archived_status(&mut child, "active").await?;
+
+    run_quietly(
+        &mut child,
+        &format!("git config branch.{branch}.remote upstream"),
+    )?;
+    let state = wait_for_archived(
+        &mut child,
+        "archived",
+        state.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(state.var.as_deref(), Some("upstream"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_marker_cleared_while_new_lookup_pending() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    set_remote(&repo, "upstream", "https://github.com/acme/gated.git")?;
+    let head = repo.head()?.peel_to_commit()?;
+    repo.branch("feature", &head, false)?;
+    set_config(&repo, "branch.feature.remote", "upstream")?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let before = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(before.var.as_deref(), Some("origin"));
+
+    run_quietly(&mut child, "git checkout -q feature")?;
+    // The gated lookup cannot answer, so only the job's report of its target
+    // can take the old marker down.
+    let start = tokio::time::Instant::now();
+    loop {
+        let state = archived_state(&mut child, &mut String::new())?;
+        assert_eq!(state.status, "pending");
+        if state.var.is_none() {
+            break;
+        }
+        if start.elapsed() > PROCESS_POLL_TIMEOUT {
+            return Err(anyhow!(
+                "The previous remote's marker outlived its branch: {state:?}"
+            ));
+        }
+        sleep(ARCHIVED_POLL_INTERVAL).await;
+    }
+
+    release_gh(&ctx)?;
+    let after = wait_for_archived(
+        &mut child,
+        "archived",
+        before.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(after.var.as_deref(), Some("upstream"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_marker_not_redrawn_when_respawn_finds_same_target() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let head = repo.head()?.peel_to_commit()?;
+    repo.branch("feature", &head, false)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let before = wait_for_archived_status(&mut child, "archived").await?;
+    // The watcher redraws too; stop it so that only the lookup can.
+    run_quietly(
+        &mut child,
+        "_stop_git_watcher; functions -c TRAPUSR1 _gpw_test_usr1; typeset -gi redraws=0; \
+         TRAPUSR1() { (( ++redraws )); _gpw_test_usr1 }",
+    )?;
+
+    run_quietly(&mut child, "git checkout -q feature")?;
+    let after = wait_for_archived(
+        &mut child,
+        "archived",
+        before.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(after.var.as_deref(), Some("origin"));
+    assert_eq!(
+        shell_value(&mut child, "$redraws")?,
+        "0",
+        "A lookup that finds the same target should not redraw the prompt"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_in_linked_worktree() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/active.git")?;
+    set_remote(&repo, "upstream", "https://github.com/acme/archived.git")?;
+    let worktree_path = ctx.temp_dir.path().join("linked");
+    repo.worktree("linked", &worktree_path, None)?;
+    set_config(&repo, "branch.linked.remote", "upstream")?;
+
+    let mut child = archived_child(&ctx, Some(&worktree_path), false)?;
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("upstream"));
+
+    run_quietly(&mut child, "git checkout -q -b elsewhere")?;
+    let state = wait_for_archived(
+        &mut child,
+        "active",
+        state.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(state.var, None);
+
+    run_quietly(&mut child, "git config branch.elsewhere.remote upstream")?;
+    let state = wait_for_archived(
+        &mut child,
+        "archived",
+        state.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(state.var.as_deref(), Some("upstream"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_follows_per_worktree_config_change() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/active.git")?;
+    set_remote(&repo, "upstream", "https://github.com/acme/archived.git")?;
+    set_config(&repo, "extensions.worktreeConfig", "true")?;
+    let branch = current_branch(&repo)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let state = wait_for_archived_status(&mut child, "active").await?;
+
+    run_quietly(
+        &mut child,
+        &format!("git config --worktree branch.{branch}.remote upstream"),
+    )?;
+    let state = wait_for_archived(
+        &mut child,
+        "archived",
+        state.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(state.var.as_deref(), Some("upstream"));
+    Ok(())
+}
+
+/// A reftable repository's HEAD file never changes, so only its table list
+/// shows a branch switch.
+#[tokio::test]
+async fn test_archived_lookup_follows_branch_switch_in_reftable_repository() -> Result<()> {
+    let ctx = TestContext::new()?;
+    fs::create_dir_all(&ctx.test_repo_path)?;
+    let git = |args: &[&str]| -> Result<()> {
+        let status = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", &format!("user.name={TEST_USER}")])
+            .args(["-c", &format!("user.email={TEST_EMAIL}")])
+            .args(args)
+            .current_dir(&ctx.test_repo_path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .context("Failed to run git")?;
+        anyhow::ensure!(status.success(), "git {args:?} failed: {status}");
+        Ok(())
+    };
+    git(&["init", "-q", "--ref-format=reftable", "-b", "main"])?;
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/acme/archived.git",
+    ])?;
+    git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/acme/active.git",
+    ])?;
+    git(&["commit", "-q", "--allow-empty", "-m", "Initial commit"])?;
+    git(&["branch", "feature"])?;
+    git(&["config", "branch.feature.remote", "upstream"])?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+
+    run_quietly(&mut child, "git checkout -q feature")?;
+    let state = wait_for_archived(
+        &mut child,
+        "active",
+        state.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(state.var, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_not_repeated_within_repo_subdirs() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let deeper = ctx.test_repo_path.join("sub/deeper");
+    fs::create_dir_all(&deeper)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let before = wait_for_archived_status(&mut child, "archived").await?;
+
+    change_directory(&mut child, &ctx.test_repo_path.join("sub"))?;
+    change_directory(&mut child, &deeper)?;
+    change_directory(&mut child, &ctx.test_repo_path)?;
+    run_quietly(&mut child, ":")?;
+
+    assert_eq!(archived_state(&mut child, &mut String::new())?, before);
+    assert_eq!(gh_calls(&ctx)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_cleared_on_leave_and_requeried_on_reentry() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let first = wait_for_archived_status(&mut child, "archived").await?;
+
+    change_directory(&mut child, &outside)?;
+    let away = archived_state(&mut child, &mut String::new())?;
+    assert_eq!(away.var, None, "Leaving should clear the marker at once");
+    assert_eq!(away.generation, first.generation);
+
+    change_directory(&mut child, &ctx.test_repo_path)?;
+    let again = wait_for_archived(
+        &mut child,
+        "archived",
+        first.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+    assert_eq!(again.var.as_deref(), Some("origin"));
+    assert_eq!(gh_calls(&ctx)?.len(), 2, "Re-entering should ask again");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_skips_non_github_remotes() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    let mut child = archived_child(&ctx, None, false)?;
+    let mut state = wait_for_archived_status(&mut child, "none").await?;
+
+    for url in [
+        "https://gitlab.com/acme/archived.git",
+        "https://github.example.com/acme/archived.git",
+        "git@github.example.com:acme/archived.git",
+        "github-work:acme/archived.git",
+        "/srv/git/acme/archived.git",
+        "file:///srv/git/acme/archived.git",
+    ] {
+        set_remote(&repo, "origin", url)?;
+        state = wait_for_archived(&mut child, "none", state.generation + 1, &mut String::new())
+            .await
+            .with_context(|| format!("For {url}"))?;
+        assert_eq!(state.var, None);
+    }
+    assert_eq!(gh_calls(&ctx)?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A directory of links to everything on PATH except gh, which GitHub's
+/// Ubuntu runners install in /usr/bin alongside the tools the plugin needs.
+fn path_without_gh(ctx: &TestContext) -> Result<PathBuf> {
+    let dir = ctx.temp_dir.path().join("no-gh-bin");
+    fs::create_dir_all(&dir)?;
+    let path = format!(
+        "/opt/homebrew/bin:{}",
+        std::env::var("PATH").context("PATH is not set")?
+    );
+    for entry_dir in std::env::split_paths(&path) {
+        let Ok(entries) = fs::read_dir(&entry_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let link = dir.join(&name);
+            if name != "gh" && !link.exists() && fs::symlink_metadata(&link).is_err() {
+                symlink(entry.path(), link)?;
+            }
+        }
+    }
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn test_archived_lookup_silent_without_gh() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let bin = path_without_gh(&ctx)?;
+    let prelude = format!(
+        "export PATH='{}'\nzstyle ':git-prompt-watcher:archived' enabled yes\n",
+        bin.display()
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    wait_for_fswatch_to_start(&mut child).await?;
+    let state = archived_state(&mut child, &mut String::new())?;
+    assert_eq!((state.status.as_str(), state.generation), ("off", 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_marker_removed_when_disabled_at_runtime() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let mut child = archived_child(&ctx, None, false)?;
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+
+    run_quietly(
+        &mut child,
+        "zstyle ':git-prompt-watcher:archived' enabled no",
+    )?;
+    let state = archived_state(&mut child, &mut String::new())?;
+    assert_eq!((state.status.as_str(), state.var), ("off", None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_pending_archived_lookup_killed_when_disabled_at_runtime() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let mut child = archived_child(&ctx, None, false)?;
+    let gh = wait_for_gh_event(&ctx, "start").await?;
+
+    run_quietly(
+        &mut child,
+        "zstyle ':git-prompt-watcher:archived' enabled no",
+    )?;
+    wait_for_shell_exit(gh)
+        .await
+        .context("Disabling the lookup should kill the one in flight")?;
+    assert_eq!(fd_handlers(&ctx, &mut child)?, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_slow_archived_lookup_does_not_block_prompt() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+
+    // The first prompt arrives while gh is still blocked.
+    let mut child = archived_child(&ctx, None, false)?;
+    wait_for_gh_event(&ctx, "start").await?;
+    assert_eq!(shell_value(&mut child, "responsive")?, "responsive");
+    let state = archived_state(&mut child, &mut String::new())?;
+    assert_eq!(state.status, "pending");
+    assert!(
+        fd_handlers(&ctx, &mut child)?.contains("_gpw_archived_handler"),
+        "A pending lookup should have a zle -F handler"
+    );
+
+    release_gh(&ctx)?;
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    assert_eq!(fd_handlers(&ctx, &mut child)?, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_superseded_archived_lookup_is_killed() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let gh = wait_for_gh_event(&ctx, "start").await?;
+
+    change_directory(&mut child, &outside)?;
+    wait_for_shell_exit(gh)
+        .await
+        .context("Leaving the repository should kill its lookup")?;
+    assert_eq!(fd_handlers(&ctx, &mut child)?, "");
+    Ok(())
+}
+
+/// The whole sequence runs as one command line, so zle never runs the handler
+/// that would read the lookup's PID, and the exit hook has to find it itself.
+#[tokio::test]
+async fn test_archived_lookup_killed_on_shell_exit() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+
+    let mut child = archived_child(&ctx, Some(&outside), false)?;
+    child.send_line(format!(
+        "cd '{}'; _gpw_archived_poll; \
+         until [[ -s $GPW_TEMP_DIR/gh-events.log ]]; do sleep 0.01; done; exit",
+        ctx.test_repo_path.display()
+    ))?;
+    let gh = wait_for_gh_event(&ctx, "start").await?;
+    child.expect(expectrl::Eof)?;
+    wait_for_shell_exit(gh)
+        .await
+        .context("Exiting the shell should kill its lookup")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_late_archived_result_is_discarded() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/active.git")?;
+    set_remote(&repo, "upstream", "https://github.com/acme/stubborn.git")?;
+    let branch = current_branch(&repo)?;
+    set_config(&repo, &format!("branch.{branch}.remote"), "upstream")?;
+    let other_path = ctx.temp_dir.path().join("other_repo");
+    let other = Repository::init(&other_path)?;
+    set_remote(&other, "origin", "https://github.com/acme/archived.git")?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let gh = wait_for_gh_event(&ctx, "start").await?;
+
+    change_directory(&mut child, &other_path)?;
+    wait_for_archived_status(&mut child, "archived").await?;
+
+    // The stubborn lookup survived SIGTERM and now answers "true" for the
+    // repository the shell has left.
+    release_gh(&ctx)?;
+    wait_for_gh_event(&ctx, "answering").await?;
+    wait_for_shell_exit(gh).await?;
+
+    let state = archived_state(&mut child, &mut String::new())?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    assert_eq!(fd_handlers(&ctx, &mut child)?, "");
+    Ok(())
+}
+
+/// A watcher restart forks a new reader while the lookup is in flight; the
+/// reader's exit at the next restart must not take the lookup with it.
+#[tokio::test]
+async fn test_watcher_restart_keeps_archived_lookup() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let shell = shell_pid(&mut child)?;
+    let gh = wait_for_gh_event(&ctx, "start").await?;
+    wait_for_lookup_pid(&mut child).await?;
+
+    let mut watcher = wait_for_fswatch_to_start(&mut child).await?;
+    for _ in 0..2 {
+        let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
+        signal::kill(shell, Signal::SIGUSR2)?;
+        wait_for_shell_exit(Pid::from_raw(reader)).await?;
+        wait_for_process_termination(watcher).await?;
+        watcher = wait_for_fswatch_to_start(&mut child).await?;
+    }
+    assert!(process_running(gh)?, "A watcher restart killed the lookup");
+
+    release_gh(&ctx)?;
+    wait_for_archived_status(&mut child, "archived").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_errors_are_silent() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/missing.git")?;
+    let mut child = archived_child(&ctx, None, false)?;
+
+    let mut transcript = String::new();
+    let state = wait_for_archived(&mut child, "unknown", 1, &mut transcript).await?;
+    assert_eq!(state.var, None);
+    for leaked in ["Not Found", "404"] {
+        assert!(
+            !transcript.contains(leaked),
+            "gh's error reached the terminal: {transcript}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_malicious_remote_urls_never_reach_gh() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    let attack = ctx.get_unique_attack_path("remote_url");
+    let attack = attack.display();
+    let mut child = archived_child(&ctx, None, false)?;
+    let mut state = wait_for_archived_status(&mut child, "none").await?;
+
+    for url in [
+        format!("https://github.com/acme/$(touch {attack})"),
+        format!("https://github.com/acme/`touch {attack}`"),
+        format!("https://github.com/acme/x;touch {attack}"),
+        format!("git@github.com:acme/x$(touch {attack}).git"),
+        "https://github.com/acme/../archived".to_owned(),
+        "https://github.com/acme/archived?x=1".to_owned(),
+        "https://github.com/acme/archived#x".to_owned(),
+        "https://github.com/acme/archived\nx".to_owned(),
+        "https://github.com/acme%2farchived".to_owned(),
+        "https://github.com/acme/archived/extra".to_owned(),
+        "https://github.com/acme/..".to_owned(),
+        "https://github.com.evil.com/acme/archived".to_owned(),
+        "https://evil.com#@github.com/acme/archived".to_owned(),
+        "evil@github.com@evil.com:acme/archived".to_owned(),
+        "https://github.com/-acme/archived --paginate".to_owned(),
+    ] {
+        set_remote(&repo, "origin", &url)?;
+        state = wait_for_archived(&mut child, "none", state.generation + 1, &mut String::new())
+            .await
+            .with_context(|| format!("For {url:?}"))?;
+    }
+    let calls = gh_calls(&ctx)?;
+    assert!(calls.is_empty(), "A malicious URL reached gh: {calls:?}");
+    assert!(
+        !ctx.get_unique_attack_path("remote_url").exists(),
+        "A remote URL ran a command"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_malicious_branch_remote_names_never_reach_gh() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/active.git")?;
+    let branch = current_branch(&repo)?;
+    let attack = ctx.get_unique_attack_path("branch_remote");
+    let attack = attack.display();
+    let mut child = archived_child(&ctx, None, false)?;
+    let mut state = wait_for_archived_status(&mut child, "active").await?;
+
+    for remote in [
+        format!("$(touch {attack})"),
+        format!("origin;touch {attack}"),
+        format!("`touch {attack}`"),
+        "-origin".to_owned(),
+        "https://github.com/acme/archived.git".to_owned(),
+    ] {
+        set_config(&repo, &format!("branch.{branch}.remote"), &remote)?;
+        state = wait_for_archived(&mut child, "none", state.generation + 1, &mut String::new())
+            .await
+            .with_context(|| format!("For {remote:?}"))?;
+        assert_eq!(state.var, None);
+    }
+    assert_eq!(gh_calls(&ctx)?.len(), 1, "Only the first lookup should run");
+    assert!(!ctx.get_unique_attack_path("branch_remote").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_remote_credentials_stay_private() -> Result<()> {
+    const SECRET: &str = "SECRETTOKEN";
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(
+        &repo,
+        "origin",
+        &format!("https://user:{SECRET}@github.com/acme/archived.git"),
+    )?;
+    let mut child = archived_child(&ctx, None, false)?;
+
+    let mut transcript = String::new();
+    let state = wait_for_archived(&mut child, "archived", 1, &mut transcript).await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    let state_dump = ctx.temp_dir.path().join("state-dump");
+    run_quietly(
+        &mut child,
+        &format!(
+            "{{ typeset -m '_gpw_archived*'; env }} > '{}'",
+            state_dump.display()
+        ),
+    )?;
+
+    let calls = gh_calls(&ctx)?.join("\n");
+    assert!(calls.contains("repos/acme/archived"), "{calls}");
+    for (place, text) in [
+        ("gh's arguments", calls),
+        ("the terminal", transcript),
+        ("shell state", fs::read_to_string(state_dump)?),
+    ] {
+        assert!(!text.contains(SECRET), "The credential reached {place}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_off_in_noninteractive_shell() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+    let prelude = archived_prelude(&ctx)?;
+
+    let output = Command::new("zsh")
+        .arg("-f")
+        .arg("-c")
+        .arg(format!(
+            "{prelude}source \"$GPW_PLUGIN_PATH\"; cd \"$GPW_REPO\"; :; \
+             print -r -- \"gen=$_gpw_archived_generation\""
+        ))
+        .env("GPW_PLUGIN_PATH", &ctx.plugin_path)
+        .env("GPW_REPO", &ctx.test_repo_path)
+        .env("GPW_TEMP_DIR", ctx.temp_dir.path())
+        .current_dir(&outside)
+        .output()
+        .context("Failed to run zsh")?;
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "gen=0\n");
+    assert_eq!(gh_calls(&ctx)?, Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_inherited_archived_variable_cleared_at_startup() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+    let prelude = archived_prelude(&ctx)?;
+    let mut child = ctx.get_zsh_child_with(
+        Some(&outside),
+        false,
+        &[("GIT_PROMPT_WATCHER_ARCHIVED", "origin")],
+        &prelude,
+    )?;
+
+    assert_eq!(
+        shell_value(&mut child, "${GIT_PROMPT_WATCHER_ARCHIVED-<unset>}")?,
+        "<unset>"
+    );
+    Ok(())
+}
+
+/// A loader such as zsh-defer passes on the status of sourcing the plugin.
+#[tokio::test]
+async fn test_sourcing_plugin_succeeds() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+
+    for cwd in [&ctx.test_repo_path, &outside] {
+        let output = Command::new("zsh")
+            .arg("-f")
+            .arg("-c")
+            .arg("source \"$GPW_PLUGIN_PATH\"; print -r -- \"status=$?\"")
+            .env("GPW_PLUGIN_PATH", &ctx.plugin_path)
+            .current_dir(cwd)
+            .output()
+            .context("Failed to run zsh")?;
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "status=0\n",
+            "Sourcing in {}",
+            cwd.display()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_resourcing_plugin_cancels_archived_lookup() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let gh = wait_for_gh_event(&ctx, "start").await?;
+    wait_for_lookup_pid(&mut child).await?;
+
+    run_quietly(&mut child, "source \"$GPW_PLUGIN_PATH\"")?;
+    wait_for_shell_exit(gh)
+        .await
+        .context("Sourcing the plugin again should kill the old lookup")?;
+    assert_eq!(
+        shell_value(&mut child, "${(@M)precmd_functions:#_gpw_archived_poll}")?,
+        "_gpw_archived_poll"
+    );
+    Ok(())
+}
+
+/// A cd in a subshell or command substitution runs the chpwd hook in a fork
+/// that has the shell's `$$` and children, so the hook must leave them alone.
+#[tokio::test]
+async fn test_subshell_cd_leaves_lookup_and_watcher_alone() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let other_path = ctx.temp_dir.path().join("other_repo");
+    Repository::init(&other_path)?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+
+    let mut child = archived_child(&ctx, None, false)?;
+    let gh = wait_for_gh_event(&ctx, "start").await?;
+    wait_for_lookup_pid(&mut child).await?;
+    let watcher = wait_for_fswatch_to_start(&mut child).await?;
+    let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
+
+    run_quietly(&mut child, &format!("(cd '{}'; :)", other_path.display()))?;
+    run_quietly(
+        &mut child,
+        &format!("x=$(cd '{}' && pwd)", outside.display()),
+    )?;
+    sleep(Duration::from_millis(300)).await;
+
+    assert!(process_running(gh)?, "A subshell cd killed the lookup");
+    assert!(
+        is_fswatch_running(watcher),
+        "A subshell cd killed the watcher"
+    );
+    assert!(
+        process_running(Pid::from_raw(reader))?,
+        "A subshell cd killed the reader"
+    );
+    assert_eq!(
+        archived_state(&mut child, &mut String::new())?.status,
+        "pending"
+    );
+
+    release_gh(&ctx)?;
+    wait_for_archived_status(&mut child, "archived").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_runs_gh_binary_not_function() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let prelude = format!(
+        "{}gh() {{ print -r -- 'lazy-loading gh completions...'; command gh \"$@\" }}\n",
+        archived_prelude(&ctx)?
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_archived_lookup_asks_for_repository_as_written() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/Acme/ArchIved.git")?;
+    let mut child = archived_child(&ctx, None, false)?;
+
+    wait_for_archived_status(&mut child, "unknown").await?;
+    let calls = gh_calls(&ctx)?;
+    assert_eq!(calls.len(), 1, "One lookup expected: {calls:?}");
+    assert!(
+        calls[0].contains("|api --hostname github.com repos/Acme/ArchIved --jq .archived|"),
+        "The name should reach gh as written: {calls:?}"
+    );
+    Ok(())
+}
+
+/// A loader that has `local_traps` set, as zsh-defer and `emulate -L zsh` do,
+/// discards the traps defined while it sources the plugin, and a SIGUSR1 sent
+/// to the shell then kills it.
+#[tokio::test]
+async fn test_redraw_trap_survives_loader_with_local_traps() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let prelude = format!(
+        "{}source() {{ emulate -L zsh; builtin source \"$@\" }}\n",
+        archived_prelude(&ctx)?
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(shell_value(&mut child, "$+functions[TRAPUSR1]")?, "1");
+    assert_eq!(shell_value(&mut child, "$+functions[TRAPUSR2]")?, "1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_plugin_never_runs_the_users_zerr_trap() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let other_path = ctx.temp_dir.path().join("other_repo");
+    Repository::init(&other_path)?;
+    let log = ctx.temp_dir.path().join("zerr.log");
+    let prelude = format!(
+        "{}TRAPZERR() {{ print -r -- \"status $? in ${{funcstack[2,-1]}}\" >> \"{}\" }}\n",
+        archived_prelude(&ctx)?,
+        log.display()
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    let first = wait_for_archived_status(&mut child, "archived").await?;
+    change_directory(&mut child, &other_path)?;
+    change_directory(&mut child, &ctx.test_repo_path)?;
+    wait_for_archived(
+        &mut child,
+        "archived",
+        first.generation + 1,
+        &mut String::new(),
+    )
+    .await?;
+
+    assert!(
+        !log.exists(),
+        "The plugin ran the user's ZERR trap: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// No precmd follows a cd made by a widget, so the chpwd hook has to start the
+/// lookup itself.
+#[tokio::test]
+async fn test_archived_lookup_starts_after_cd_from_widget() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+    let prelude = format!(
+        "{}bindkey -e\ncd_widget() {{ cd '{}'; zle reset-prompt }}\nzle -N cd_widget\nbindkey '^]' cd_widget\n",
+        archived_prelude(&ctx)?,
+        ctx.test_repo_path.display()
+    );
+    let mut child = ctx.get_zsh_child_with(Some(&outside), false, &[], &prelude)?;
+
+    child.send("\x1d")?;
+    wait_for_gh_event(&ctx, "start").await?;
+    release_gh(&ctx)?;
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    Ok(())
+}
+
+/// The lookup may exit between the plugin finding it and signalling it, and
+/// that is not an error to report through the user's ZERR trap.
+#[tokio::test]
+async fn test_stopping_an_exited_lookup_never_runs_the_users_zerr_trap() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let log = ctx.temp_dir.path().join("zerr.log");
+    let prelude = format!(
+        "{}TRAPZERR() {{ print -r -- \"status $? in ${{funcstack[2,-1]}}\" >> \"{}\" }}\n",
+        archived_prelude(&ctx)?,
+        log.display()
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    wait_for_gh_event(&ctx, "start").await?;
+    wait_for_lookup_pid(&mut child).await?;
+
+    run_quietly(
+        &mut child,
+        "functions -c _gpw_ppid_of _gpw_test_ppid_of; \
+         _gpw_ppid_of() { _gpw_test_ppid_of \"$@\"; : > \"$GPW_TEMP_DIR/gh-release\"; sleep 0.5 }",
+    )?;
+    run_quietly(&mut child, "_gpw_archived_cancel")?;
+    wait_for_gh_event(&ctx, "answering").await?;
+
+    assert!(
+        !log.exists(),
+        "The plugin ran the user's ZERR trap: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
     Ok(())
 }

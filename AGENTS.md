@@ -18,8 +18,8 @@ Git Prompt Watcher is a **zsh plugin** (oh-my-zsh compatible) that provides real
 
 Key characteristics:
 
-- Core functionality: `git-prompt-watcher.plugin.zsh` (177 lines)
-- Test suite: `tests/git_prompt_watcher_tests.rs` (1,399 lines, 27 tests)
+- Core functionality: `git-prompt-watcher.plugin.zsh`
+- Test suite: `tests/git_prompt_watcher_tests.rs`
 - Uses `fswatch` for file system monitoring and POSIX signals (`SIGUSR1`, `SIGUSR2`) for shell communication
 - Production-quality security testing including command injection prevention
 
@@ -66,7 +66,8 @@ just clean           # Clean build artifacts (cargo clean)
 - **Signal handling**: `SIGUSR1` for prompt updates, `SIGUSR2` for watcher restarts (`TRAPUSR1`/`TRAPUSR2`)
 - **Git detection**: Monitors `.git/index`, `.git/HEAD`, `.git/refs`, `.git/info/exclude`, working directory
 - **Gitignore integration**: Respects ignore patterns, restarts watcher when `.gitignore` changes
-- **Process management**: Clean job control (`&!`) and cleanup via `zshexit_functions` and termination traps
+- **Process management**: Clean job control (`&!`) and cleanup via `zshexit_functions`; after a terminating signal, the reader subprocess reaps fswatch. A subshell that calls `exit` runs the shell's exit hooks, so background subshells clear them or never call `exit`
+- **Archived remote lookup** (opt-in via `zstyle ':git-prompt-watcher:archived' enabled yes`): a `precmd` hook (`_gpw_archived_poll`) compares a fork-free signature of HEAD and the Git configuration files' metadata, and on a change runs `_gpw_archived_job` in a process substitution watched with `zle -F`. The job resolves the branch's remote and runs `gh api`; the handler exports `GIT_PROMPT_WATCHER_ARCHIVED` and redraws through `SIGUSR1`. Fd handlers are never added or removed from signal traps; zsh documents removing one from a trap as unpredictable
 
 ## Test Infrastructure (`tests/git_prompt_watcher_tests.rs`)
 
@@ -83,8 +84,9 @@ Uses modern Rust testing with these key dependencies:
 1. **Plugin lifecycle**: Loading, fswatch management, process cleanup
 2. **File monitoring**: Change detection, gitignore respect, watcher restarts
 3. **Git operations**: Staging, commits, branch switches, repository changes
-4. **Security**: Command injection prevention, malicious gitignore handling
+4. **Security**: Command injection prevention, malicious gitignore handling, malicious remote URLs and remote names
 5. **Signal delivery**: Prompt update mechanisms, signal handling safety
+6. **Archived remote lookup**: A stub `gh` on `PATH` answers by repository name, so no test reaches the network
 
 # Security Considerations
 
@@ -105,6 +107,7 @@ When modifying the plugin, always test security scenarios with malicious input p
 - **zsh/oh-my-zsh**: Shell framework
 - **git**: Version control system
 - **Starship** (optional): Modern shell prompt
+- **gh** (optional): GitHub CLI, for the archived remote lookup
 
 ## Development Dependencies (Rust)
 

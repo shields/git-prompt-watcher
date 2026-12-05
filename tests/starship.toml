@@ -1,6 +1,6 @@
 # Minimal starship config for testing git status in prompt
 # Uses simple prompt format that matches test expectations
-format = "$git_branch$git_status$character"
+format = "${env_var.GIT_PROMPT_WATCHER_ARCHIVED}$git_branch$git_status$character"
 
 [git_status]
 format = '($all_status$ahead_behind )'
@@ -23,3 +23,6 @@ style = ""
 [character]
 success_symbol = "test> "
 error_symbol = "test> "
+
+[env_var.GIT_PROMPT_WATCHER_ARCHIVED]
+format = "archived:$env_value "
