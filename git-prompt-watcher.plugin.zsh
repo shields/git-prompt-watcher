@@ -166,6 +166,10 @@ _start_git_watcher() {
     {
         # Clean up temp files when the reader ends, and exit promptly
         # when signalled so _stop_git_watcher can reap it with SIGTERM.
+        # An exit from a subshell runs the zshexit hooks there too, and the
+        # shell's hooks would then act on its state from the reader.
+        zshexit_functions=()
+        (( $+functions[zshexit] )) && unfunction zshexit
         trap 'rm -rf "$pipe_dir"; rm -f "$filter_file"' EXIT
         trap 'exit' INT TERM HUP
 
@@ -341,6 +345,7 @@ TRAPUSR2() {
 # keeps running and reaps it, so this wait is only needed at exit, which keeps
 # _stop_git_watcher fast on the interactive path.
 _git_prompt_watcher_exit() {
+    (( ZSH_SUBSHELL )) && return 0
     _gpw_focus_stop
     local pid=$_git_prompt_watcher_pid
     _stop_git_watcher
