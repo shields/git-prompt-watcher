@@ -316,6 +316,10 @@ export PATH="/opt/homebrew/bin:$PATH"
 DISABLE_AUTO_UPDATE=true
 DISABLE_UPDATE_PROMPT=true
 
+zmodload zsh/datetime
+exec 2>>"$GPW_TEMP_DIR/trace.log"
+PS4='+%D{%H:%M:%S.%.} %N:%i> '
+setopt xtrace
 # No trap on a terminating signal: one here would override the plugin's own
 # handling of it and hide from these tests how a real shell behaves.
 "#;
@@ -378,6 +382,35 @@ precmd() { echo "$PROMPT_MARKER" }
 
         Ok(session)
     }
+}
+
+
+fn debug_dump(ctx: &TestContext, child: &mut OsSession, label: &str) {
+    eprintln!("===== DEBUG {label} =====");
+    for name in ["trace.log", "job.log", "gh-calls.log", "gh-events.log"] {
+        let p = ctx.temp_dir.path().join(name);
+        eprintln!(
+            "--- {name} ---\n{}",
+            fs::read_to_string(&p).unwrap_or_else(|e| format!("<{e}>"))
+        );
+    }
+    if let Ok(o) = Command::new("ps")
+        .args(["-axo", "pid,ppid,pgid,stat,etime,command"])
+        .output()
+    {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            if ["zsh", "fswatch", "gh", "sleep", "git"].iter().any(|k| l.contains(k)) {
+                eprintln!("PS {l}");
+            }
+        }
+    }
+    if let Ok(found) = child.check(Regex("(?s).+")) {
+        eprintln!(
+            "--- pty ---\n{:?}",
+            String::from_utf8_lossy(found.get(0).unwrap_or_default())
+        );
+    }
+    eprintln!("===== END {label} =====");
 }
 
 /// Polls the system to check if the fswatch process with the given PID is running.
@@ -1500,7 +1533,11 @@ async fn test_watcher_reaped_when_shell_dies_while_stopping_it() -> Result<()> {
     let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
 
     child.send_line("functions[_gpw_kill_if_child]+=$'\\nkill -KILL $$'; _stop_git_watcher")?;
-    wait_for_shell_exit(shell).await?;
+    let r = wait_for_shell_exit(shell).await;
+    if r.is_err() {
+        debug_dump(&ctx, &mut child, "reaped: shell exit");
+    }
+    r?;
 
     // Where nothing reaps orphans, as under Docker's PID 1, a killed fswatch
     // stays a zombie, which counts as stopped here.
@@ -3092,7 +3129,11 @@ async fn test_archived_lookup_killed_on_shell_exit() -> Result<()> {
          until [[ -s $GPW_TEMP_DIR/gh-events.log ]]; do sleep 0.01; done; exit",
         ctx.test_repo_path.display()
     ))?;
-    let gh = wait_for_gh_event(&ctx, "start").await?;
+    let r = wait_for_gh_event(&ctx, "start").await;
+    if r.is_err() {
+        debug_dump(&ctx, &mut child, "killed_on_exit: start");
+    }
+    let gh = r?;
     child.expect(expectrl::Eof)?;
     wait_for_shell_exit(gh)
         .await
@@ -3525,7 +3566,13 @@ async fn test_archived_lookup_starts_after_cd_from_widget() -> Result<()> {
     let mut child = ctx.get_zsh_child_with(Some(&outside), false, &[], &prelude)?;
 
     child.send("\x1d")?;
-    wait_for_gh_event(&ctx, "start").await?;
+    let r = wait_for_gh_event(&ctx, "start").await;
+    if r.is_err() {
+        debug_dump(&ctx, &mut child, "widget: start");
+        eprintln!("STATE {:?}", shell_value(&mut child, "gd=$_git_prompt_current_git_dir st=$_gpw_archived_status gen=$_gpw_archived_generation fd=$_gpw_archived_fd files=$_gpw_archived_files gh=$+commands[gh] zle=$options[zle]"));
+        debug_dump(&ctx, &mut child, "widget: after state");
+    }
+    r?;
     release_gh(&ctx)?;
     let state = wait_for_archived_status(&mut child, "archived").await?;
     assert_eq!(state.var.as_deref(), Some("origin"));

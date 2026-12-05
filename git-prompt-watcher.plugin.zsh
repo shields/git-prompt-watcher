@@ -409,7 +409,7 @@ _gpw_archived_spawn() {
     _gpw_archived_cancel
     (( ++_gpw_archived_generation ))
     _gpw_archived_status=pending
-    if ! exec {_gpw_archived_fd}< <(_gpw_archived_job </dev/null 2>/dev/null); then
+    if ! exec {_gpw_archived_fd}< <(_gpw_archived_job </dev/null 2>>"$GPW_TEMP_DIR/job.log"); then
         _gpw_archived_fd="" _gpw_archived_status=unknown
         unset GIT_PROMPT_WATCHER_ARCHIVED
         return 0

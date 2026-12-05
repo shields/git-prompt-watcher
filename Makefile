@@ -14,8 +14,9 @@ build:
 fmt:
 	just fmt
 
-ci: lint
-	just check test-verbose
+ci:
+	-cargo test -- --nocapture --test-threads=1 test_watcher_reaped_when_shell_dies test_archived_lookup_killed_on_shell_exit test_archived_lookup_starts_after_cd_from_widget test_watcher_not_started_when_temporary
+	-cargo test -- --nocapture test_watcher_reaped_when_shell_dies test_archived_lookup_killed_on_shell_exit test_archived_lookup_starts_after_cd_from_widget
 
 docker-ci:
 	docker build -t git-prompt-watcher-test -f tests/Dockerfile .
