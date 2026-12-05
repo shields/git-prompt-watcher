@@ -2317,14 +2317,14 @@ async fn test_exit_in_subshell_leaves_watcher_running() -> Result<()> {
 
 /// A failed mktemp must end the setup. Going on with empty paths would make a
 /// root shell create a FIFO at /pipe.
-#[tokio::test]
-async fn test_watcher_not_started_when_temporary_files_cannot_be_created() -> Result<()> {
+fn assert_watcher_not_started_when_mktemp_fails(failing: &str) -> Result<()> {
     let ctx = TestContext::new()?;
     let _repo = ctx.create_test_repo()?;
     let log = ctx.temp_dir.path().join("mkfifo.log");
+    // macOS's mktemp -t ignores TMPDIR, so only a function makes it fail everywhere.
     let prelude = format!(
-        "export TMPDIR='{}'\nmkfifo() {{ print -r -- \"$*\" >> '{}'; return 1 }}\n",
-        ctx.temp_dir.path().join("missing").display(),
+        "mktemp() {{ {failing} && return 1; command mktemp \"$@\" }}\n\
+         mkfifo() {{ print -r -- \"$*\" >> '{}'; return 1 }}\n",
         log.display()
     );
     let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
@@ -2336,6 +2336,16 @@ async fn test_watcher_not_started_when_temporary_files_cannot_be_created() -> Re
         fs::read_to_string(&log).unwrap_or_default()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn test_watcher_not_started_when_filter_file_cannot_be_created() -> Result<()> {
+    assert_watcher_not_started_when_mktemp_fails("[[ $1 != -d ]]")
+}
+
+#[tokio::test]
+async fn test_watcher_not_started_when_pipe_directory_cannot_be_created() -> Result<()> {
+    assert_watcher_not_started_when_mktemp_fails("[[ $1 == -d ]]")
 }
 
 #[tokio::test]
