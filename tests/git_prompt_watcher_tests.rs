@@ -1485,6 +1485,32 @@ async fn test_watcher_killed_when_shell_is_hung_up() -> Result<()> {
     Ok(())
 }
 
+/// A terminal that closes sends escalating signals, and one can kill the shell
+/// partway through stopping the watcher in its exit hook. Whichever process it
+/// has signalled by then, fswatch must not be left running with nothing to reap
+/// it.
+#[tokio::test]
+async fn test_watcher_reaped_when_shell_dies_while_stopping_it() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let watcher_pid = wait_for_fswatch_to_start(&mut child).await?;
+    let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
+
+    child.send_line("functions[_gpw_kill_if_child]+=$'\\nkill -KILL $$'; _stop_git_watcher")?;
+    child.expect(expectrl::Eof)?;
+
+    let reaped = wait_for_process_termination(watcher_pid).await;
+    if reaped.is_err() {
+        let _ = signal::kill(Pid::from_raw(i32::try_from(watcher_pid)?), Signal::SIGKILL);
+    }
+    reaped.context("fswatch outlived a shell killed while stopping it")?;
+    wait_for_shell_exit(Pid::from_raw(reader))
+        .await
+        .context("The reader should exit once fswatch is gone")?;
+    Ok(())
+}
+
 /// A shell whose terminal is destroyed while it waits on a foreground job has
 /// only SIGHUP to tell it so, because it is not reading the tty to find out the
 /// hard way. A handler that swallows that signal leaves the shell running for

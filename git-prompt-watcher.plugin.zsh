@@ -232,15 +232,18 @@ _start_git_watcher() {
 }
 
 _stop_git_watcher() {
-    # Reap the reader first with SIGTERM so it runs its cleanup trap (removing
-    # the pipe and filter temp files) and stops holding the terminal open; then
-    # SIGKILL fswatch, which ignores SIGTERM. Killing the reader explicitly
-    # (rather than letting it notice fswatch's exit by polling) avoids a delay
-    # of up to one poll interval, which otherwise leaves the watcher holding the
-    # tty after the shell exits. Sending SIGKILL directly also avoids a blocking
-    # sleep that would lag every cd/restart.
-    _gpw_kill_if_child "$_git_prompt_reader_pid" TERM
+    # SIGKILL fswatch, which ignores SIGTERM, before the reader. A shell killed
+    # between the two, as a closing terminal's escalating signals can do during
+    # the exit hook, then leaves a reader that sees fswatch gone and cleans up;
+    # killed the other way round, it leaves fswatch with nothing to reap it.
+    # Then SIGTERM the reader so it runs its cleanup trap (removing the pipe
+    # and filter temp files) and stops holding the terminal open. Killing the
+    # reader explicitly (rather than letting it notice fswatch's exit by
+    # polling) avoids a delay of up to one poll interval, which otherwise
+    # leaves the watcher holding the tty after the shell exits. Sending SIGKILL
+    # directly also avoids a blocking sleep that would lag every cd/restart.
     _gpw_kill_if_child "$_git_prompt_watcher_pid" KILL
+    _gpw_kill_if_child "$_git_prompt_reader_pid" TERM
     # Remove the temp files here rather than relying solely on the reader's EXIT
     # trap: the reader may be signalled before that trap is installed (a restart
     # that stops it immediately after starting it), which would orphan them.
@@ -601,10 +604,10 @@ _gpw_focus_stop() {
 _git_prompt_watcher_exit() {
     (( ZSH_SUBSHELL )) && return 0
     _gpw_focus_stop
-    _gpw_archived_take_pid
-    _gpw_archived_kill
     local pid=$_git_prompt_watcher_pid
     _stop_git_watcher
+    _gpw_archived_take_pid
+    _gpw_archived_kill
     local i
     for i in {1..50}; do
         kill -0 "$pid" 2>/dev/null || break
