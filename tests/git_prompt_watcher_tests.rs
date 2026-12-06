@@ -869,7 +869,7 @@ fn batch_requests_prelude(ctx: &TestContext, requests: &Path) -> Result<String> 
              while :; do\n\
              if [ -e '{requests}'/$((n + 1)) ]; then\n\
              n=$((n + 1))\n\
-             echo NoOp\n\
+             printf '%s\\nNoOp\\n' '{requests}'/$n\n\
              fi\n\
              sleep 0.01\n\
              done\n",
@@ -1438,6 +1438,154 @@ async fn test_gitignore_change_handling() -> Result<()> {
     Ok(())
 }
 
+/// A prompt that runs `git status` makes Git create and remove `index.lock`
+/// each time, so a redraw for that alone would never end. With the archived
+/// lookup on, the helper also watches the Git directory itself.
+#[tokio::test]
+async fn test_git_lock_files_alone_do_not_redraw() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = archived_child(&ctx, None, false)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    wait_until_watching(&ctx, &mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    let before = count_lines(&redraws)?;
+
+    let lock = ctx.test_repo_path.join(".git/index.lock");
+    for _ in 0..3 {
+        fs::write(&lock, "")?;
+        fs::remove_file(&lock)?;
+        sleep(Duration::from_millis(100)).await;
+    }
+    // Long enough for fswatch to end the batches and the shell to read them.
+    sleep(CHANGE_RETRY_INTERVAL / 2).await;
+    read_pending_output(&mut child)?;
+    assert_eq!(
+        count_lines(&redraws)?,
+        before,
+        "A lock file redrew the prompt"
+    );
+
+    change_until_logged(&ctx, &mut child, &redraws, before + 1, true).await?;
+    Ok(())
+}
+
+/// fswatch 1.14, as in Debian, reports events on one watched file under the name
+/// of another, such as a commit's rewrite of the index as a change to
+/// `info/exclude`. Only an ignore file whose metadata changed restarts fswatch,
+/// which an event that changes no content, here a change of mode, stands in for.
+#[tokio::test]
+async fn test_event_on_unchanged_ignore_file_does_not_restart_fswatch() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let exclude = ctx.test_repo_path.join(".git/info/exclude");
+    fs::create_dir_all(exclude.parent().context("exclude has no parent")?)?;
+    fs::write(&exclude, "")?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    wait_until_watching(&ctx, &mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    let before = count_lines(&redraws)?;
+
+    let start = tokio::time::Instant::now();
+    let mut mode = 0o600;
+    while count_lines(&redraws)? == before {
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "A change of mode was never reported"
+        );
+        fs::set_permissions(&exclude, fs::Permissions::from_mode(mode))?;
+        mode ^= 0o044;
+        sleep(CHANGE_RETRY_INTERVAL / 10).await;
+        read_pending_output(&mut child)?;
+    }
+    // The helper reports a restart before the redraw of the same batch.
+    assert_eq!(get_watcher_pid(&mut child)?, pid);
+    assert!(is_fswatch_running(pid));
+    Ok(())
+}
+
+/// Every start of fswatch begins by listing the ignored directories.
+fn fswatch_starts(calls: &Path) -> Result<usize> {
+    match fs::read_to_string(calls) {
+        Ok(logged) => Ok(logged
+            .lines()
+            .filter(|line| line.contains("ls-files --others --ignored"))
+            .count()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn wait_for_fswatch_starts(session: &mut OsSession, calls: &Path, want: usize) -> Result<()> {
+    let start = tokio::time::Instant::now();
+    while fswatch_starts(calls)? < want {
+        read_pending_output(session)?;
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "fswatch started {} times, not {want}",
+            fswatch_starts(calls)?
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    Ok(())
+}
+
+/// The same fswatch can report a change to one ignore file under the name of
+/// another, so a batch that names an ignore file whose metadata is unchanged
+/// says nothing about the others. A change to `.gitignore` that the stand-in
+/// reports as one to `info/exclude` still restarts fswatch.
+#[tokio::test]
+async fn test_change_reported_under_another_ignore_files_name_restarts_fswatch() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let gitignore = ctx.test_repo_path.join(".gitignore");
+    fs::write(&gitignore, "a\n")?;
+    let exclude = ctx.test_repo_path.canonicalize()?.join(".git/info/exclude");
+    fs::create_dir_all(exclude.parent().context("exclude has no parent")?)?;
+    fs::write(&exclude, "")?;
+    let calls = ctx.temp_dir.path().join("git-calls.log");
+    let first = ctx.temp_dir.path().join("fswatch-first");
+    let trigger = ctx.temp_dir.path().join("fswatch-trigger");
+    let prelude = format!(
+        "{}{}",
+        git_logging_prelude(&ctx, &calls)?,
+        path_stub_prelude(
+            &ctx,
+            "fswatch-bin",
+            "fswatch",
+            &format!(
+                "#!/bin/sh\n\
+                 if mkdir '{first}' 2> /dev/null; then\n\
+                 while [ ! -e '{trigger}' ]; do sleep 0.01; done\n\
+                 printf '%s\\nNoOp\\n' '{exclude}'\n\
+                 fi\n\
+                 exec sleep 3600\n",
+                first = first.display(),
+                trigger = trigger.display(),
+                exclude = exclude.display(),
+            ),
+        )?
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    // The helper reports fswatch once it has recorded the ignore files' metadata.
+    let start = tokio::time::Instant::now();
+    while shell_value(&mut child, "$_gpw_fswatch_pid")?.is_empty() {
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "The helper never started fswatch"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    fs::write(&gitignore, "bb\n")?;
+    fs::write(&trigger, "")?;
+
+    wait_for_fswatch_starts(&mut child, &calls, 2)
+        .await
+        .context("A change to .gitignore, reported as one to info/exclude, did not restart fswatch")
+}
+
 /// fswatch can write the batches of one change back to back, so the next batch
 /// is already queued when the helper restarts it for the first. That batch
 /// describes a change the restart reads anew, and must not restart fswatch again.
@@ -1466,28 +1614,12 @@ async fn test_queued_batches_do_not_restart_fswatch_again() -> Result<()> {
     );
     let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
 
-    // Every start of fswatch begins by listing the ignored directories.
-    let starts = || -> Result<usize> {
-        match fs::read_to_string(&calls) {
-            Ok(logged) => Ok(logged
-                .lines()
-                .filter(|line| line.contains("ls-files --others --ignored"))
-                .count()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(error.into()),
-        }
-    };
-    let start = tokio::time::Instant::now();
-    while starts()? < 2 {
-        read_pending_output(&mut child)?;
-        if start.elapsed() > PROCESS_POLL_TIMEOUT {
-            return Err(anyhow!("The first batch did not restart fswatch"));
-        }
-        sleep(POLL_INTERVAL).await;
-    }
+    wait_for_fswatch_starts(&mut child, &calls, 2)
+        .await
+        .context("The first batch did not restart fswatch")?;
     sleep(WATCHER_RESTART_TIME).await;
     assert_eq!(
-        starts()?,
+        fswatch_starts(&calls)?,
         2,
         "A batch queued behind the first restarted fswatch again"
     );
