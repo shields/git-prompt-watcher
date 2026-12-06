@@ -1195,8 +1195,10 @@ async fn test_restart_for_a_signal_never_runs_the_users_zerr_trap() -> Result<()
 
 /// zle calls a handler again at once for as long as its descriptor reports an
 /// error, so one whose pipe is closed has to go, and the watcher has to get a new
-/// pipe. The new pipe replaces the old one outright: nothing of it stays open,
-/// and the restart it makes answers a restart that was waiting.
+/// pipe. Where zle watches descriptors with select, as on macOS, the handler is
+/// never called for it, and the next prompt replaces the pipe. The new pipe
+/// replaces the old one outright: nothing of it stays open, and the restart it
+/// makes answers a restart that was waiting.
 #[tokio::test]
 async fn test_notify_handler_does_not_spin_when_its_pipe_is_closed() -> Result<()> {
     let ctx = TestContext::new()?;
@@ -1207,13 +1209,18 @@ async fn test_notify_handler_does_not_spin_when_its_pipe_is_closed() -> Result<(
     run_quietly(
         &mut child,
         &format!(
-            "{}; open_fds() {{ local -a open=(/dev/fd/*(N)); print ${{#open}} }}",
+            "{}; open_fds() {{ local -a open=(/dev/fd/*(N)); print ${{#open}} }}; \
+             close_pipe() {{ kill -USR2 $$; exec {{_gpw_notify_fd}}>&- }}; \
+             bindkey -e; zle -N close_pipe; bindkey '^]' close_pipe",
             log_redraws(&redraws)
         ),
     )?;
     let open_before = shell_value(&mut child, "$(open_fds)")?;
 
-    run_quietly(&mut child, "kill -USR2 $$; exec {_gpw_notify_fd}>&-")?;
+    child.send("\x1d")?;
+    sleep(SIGNAL_PROCESSING_TIME).await;
+    read_pending_output(&mut child)?;
+    child.send_line("")?;
     wait_for_watcher_restart(&mut child, initial)
         .await
         .context("The watcher kept its closed pipe")?;
