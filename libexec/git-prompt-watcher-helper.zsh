@@ -22,12 +22,12 @@ zmodload zsh/datetime zsh/system || exit 1
 zmodload -F zsh/stat b:zstat || exit 1
 zmodload -F zsh/files b:zf_rm || exit 1
 
-integer shell_pid=$1 archived=$2 stop=0 restart=0 generation=0
+integer shell_pid=$1 archived=$2 stop=0 restart=0 generation=0 changed=0
 float next_alive=0
 typeset fswatch_pid="" gh_pid="" job_pid="" gh_remote="" gh_slug="" sig="" poll=1
-typeset dir="" git_dir="" repo_root="" common=""
+typeset dir="" git_dir="" repo_root="" common="" git_locks=""
 typeset -a ignore_names=()
-typeset -A cache=()
+typeset -A cache=() ignore_sigs=()
 
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_SPINNER_DISABLED=1
 unset GH_FORCE_TTY CLICOLOR_FORCE GH_DEBUG DEBUG
@@ -75,16 +75,25 @@ run() {
     job_pid=""
 }
 
+# Sets REPLY to a signature of a file's metadata, never its contents.
+file_sig() {
+    local -A meta
+    [[ -e $1 ]] && zstat -H meta -F '%s.%N' -- $1 2>/dev/null
+    REPLY=${meta[inode]-}:${meta[size]-}:${meta[mtime]-}
+}
+
+# Whether any ignore file differs from when fswatch started.
+ignore_files_changed() {
+    local file
+    for file in ${(k)ignore_sigs}; do
+        file_sig $file
+        [[ $REPLY == "${ignore_sigs[$file]}" ]] || return 0
+    done
+    return 1
+}
+
 start_fswatch() {
     stop_fswatch
-
-    # Directories that Git ignores, as fswatch filter patterns.
-    run git ls-files --others --ignored --exclude-standard --directory
-    {
-        print -r -- '.git/objects/.*'
-        print -r -- '.git/logs/.*'
-        sed 's|/$|/.*|' $dir/out
-    } > $dir/filter
 
     # Nested .gitignore files need explicit watches on Linux/inotify. Git lists
     # them without scanning ignored build directories, unrelated nested
@@ -112,8 +121,25 @@ start_fswatch() {
     # --path expands a leading ~.
     local global=$(command git config --global --path core.excludesfile 2>/dev/null)
     [[ -n $global && -f $global ]] && ignore_files+=($global)
-    # A change to any of these rebuilds the filter.
+    # A change to any of these rebuilds the filter. Some fswatch versions report
+    # events on one watched file under another's name, so the files' metadata
+    # is compared after every batch, whatever names it gave.
     ignore_names=(.gitignore ${global:+${global:t}})
+    ignore_sigs=()
+    for file in $ignore_files $git_dir/info/exclude; do
+        file_sig $file
+        ignore_sigs[${file:A}]=$REPLY
+    done
+
+    # Directories that Git ignores, as fswatch filter patterns. It is built after
+    # the metadata above is recorded, so an ignore file that changes in between is
+    # read here and noticed again by the next batch.
+    run git ls-files --others --ignored --exclude-standard --directory
+    {
+        print -r -- '.git/objects/.*'
+        print -r -- '.git/logs/.*'
+        sed 's|/$|/.*|' $dir/out
+    } > $dir/filter
 
     local -a paths=($git_dir/index $git_dir/HEAD $git_dir/refs $git_dir/info/exclude)
     (( archived )) && paths+=($common/config $git_dir/config.worktree $git_dir/reftable)
@@ -123,7 +149,12 @@ start_fswatch() {
     # --batch-marker ends each batch with a "NoOp" line, so that a change to many
     # files redraws once. fswatch tolerates paths that do not exist yet, such as
     # the index before the first commit.
-    fswatch --batch-marker --filter-from=$dir/filter --latency=0.1 \
+    # fswatch 1.14, as in Debian, reports opening and reading a file as an event,
+    # so the helper's own reads of HEAD and the configuration would be reported
+    # after every batch.
+    local -a events=(Created Updated Removed Renamed OwnerModified AttributeModified
+        MovedFrom MovedTo)
+    fswatch --batch-marker --filter-from=$dir/filter --latency=0.1 ${events/#/--event=} \
         -- $paths $ignore_files ${repo_root:-$PWD} \
         < /dev/null > $dir/events 2> /dev/null {ev}>&- &
     fswatch_pid=$!
@@ -174,14 +205,12 @@ stop_lookup() {
 check_archived() {
     (( archived )) || return 0
     local head="" new file
-    local -A meta
     { head=$(<$git_dir/HEAD) } 2>/dev/null
     [[ $head == 'ref: '* ]] || head=detached
     new=$head
     for file in $common/config $git_dir/config.worktree $git_dir/reftable/tables.list; do
-        meta=()
-        [[ -e $file ]] && zstat -H meta -F '%s.%N' -- $file 2>/dev/null
-        new+=$'\0'${meta[inode]-}:${meta[size]-}:${meta[mtime]-}
+        file_sig $file
+        new+=$'\0'$REPLY
     done
     [[ $new == "$sig" ]] && return 0
     sig=$new
@@ -284,6 +313,11 @@ if (( archived )) && (( ! $+commands[gh] )); then
 fi
 (( archived )) || emit archived off 0
 
+# Git creates and removes a lock file for each command that writes, including a
+# prompt's git status refreshing the index. A redraw for one alone would run the
+# prompt's git status again, and that would create the next one.
+git_locks="(${(b)git_dir:A}|${(b)common:A})/*.lock"
+
 start_fswatch
 check_archived
 
@@ -292,14 +326,21 @@ while (( ! stop )); do
     if [[ -n $gh_pid ]]; then poll=0.1; else poll=1; fi
     if IFS= read -r -t $poll -u $ev line; then
         if [[ $line == NoOp ]]; then
-            if (( restart )); then
-                restart=0
-                start_fswatch
+            if (( changed )); then
+                changed=0
+                ignore_files_changed && restart=1
+                if (( restart )); then
+                    restart=0
+                    start_fswatch
+                fi
+                check_archived
+                emit redraw
             fi
-            check_archived
-            emit redraw
-        elif (( ${ignore_names[(Ie)${line:t}]} )) || [[ $line == */info/exclude ]]; then
-            restart=1
+        elif [[ ${line:A} != ${~git_locks} ]]; then
+            changed=1
+            if (( ${ignore_names[(Ie)${line:t}]} )) && [[ -z ${ignore_sigs[${line:A}]+x} ]]; then
+                restart=1
+            fi
         fi
     fi
     if [[ -n $gh_pid ]] && ! kill -0 $gh_pid 2>/dev/null; then
