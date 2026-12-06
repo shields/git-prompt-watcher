@@ -42,7 +42,7 @@ It solves the problem of slow shell prompts in large Git repositories by avoidin
 
 ## How It Works
 
-The plugin runs `fswatch` in the background to monitor key Git files (`.git/index`, `.git/HEAD`, `.git/refs`), your `.gitignore` files, and the working directory. When a change is detected, it sends a `SIGUSR1` signal to the parent Zsh process, which triggers `zle reset-prompt` to redraw your prompt.
+The plugin runs `fswatch` in the background to monitor key Git files (`.git/index`, `.git/HEAD`, `.git/refs`), your `.gitignore` files, and the working directory. When a change is detected, it notifies the parent Zsh process over a pipe that ZLE watches, which triggers `zle reset-prompt` to redraw your prompt once ZLE is waiting for input. Sending the shell `SIGUSR1` also redraws the prompt, and `SIGUSR2` restarts the watcher.
 
 In direct iTerm2 and Ghostty sessions, the plugin enables focus reporting while Zsh is editing a command. After a focus-out event, watcher updates wait until focus returns, then redraw once without changing the command being typed. This prevents background prompt updates from triggering iTerm2's new-output indicator. Focus reporting is disabled before running commands, during incremental history search, and on shell exit. Other terminals and sessions inside tmux or GNU Screen retain immediate updates.
 
