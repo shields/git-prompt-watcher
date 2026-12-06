@@ -20,7 +20,7 @@ Key characteristics:
 
 - Core functionality: `git-prompt-watcher.plugin.zsh`
 - Test suite: `tests/git_prompt_watcher_tests.rs`
-- Uses `fswatch` for file system monitoring; the reader asks the shell for redraws over a pipe watched with `zle -F`, and the shell also accepts POSIX signals (`SIGUSR1`, `SIGUSR2`) from outside
+- Uses `fswatch` for file system monitoring, run by a per-repository helper process that the shell reads through a `zle -F` handler; nothing signals the shell
 - Production-quality security testing including command injection prevention
 
 # Development Commands
@@ -60,14 +60,16 @@ just clean           # Clean build artifacts (cargo clean)
 
 # Architecture and Code Structure
 
-## Core Plugin Logic (`git-prompt-watcher.plugin.zsh`)
+## Core Plugin Logic (`git-prompt-watcher.plugin.zsh`, `libexec/git-prompt-watcher-helper.zsh`)
 
-- **Watcher lifecycle**: `_start_git_watcher()`, `_stop_git_watcher()`, `_check_git_repo_change()` (restarts the watcher on directory/repo changes)
-- **Signal handling**: `SIGUSR1` for prompt updates, `SIGUSR2` for watcher restarts (`TRAPUSR1`/`TRAPUSR2`). The plugin never sends the shell a signal that can arrive while zle draws: zsh runs a trap as soon as its signal arrives whenever it is not queueing signals, and a `reset-prompt` from inside a redraw loses output or crashes the shell. The reader writes to a non-blocking FIFO opened with the shell's first watcher (`_gpw_notify_fd`), and `TRAPUSR1`/`TRAPUSR2` only write a request there (`TRAPUSR2` also sets `_gpw_restart_pending`); where there is no FIFO, before the first watcher and without zle, they act directly. The FIFO's `zle -F` handler restarts the watcher if asked and redraws through `_gpw_redraw`, which signals the shell synchronously so that `TRAPUSR1` sees `WIDGET`; the plugin signals the shell only from code that runs while zle waits for input. The `precmd` hook `_gpw_notify_drain` discards the requests made while a command ran, which the prompt about to be drawn satisfies, and leaves a pending restart to the handler. It also gives the watcher a new pipe when the descriptor was closed: on macOS zle watches descriptors with `select`, which fails for a closed one, and then calls no handler until the next key. zsh 5.9 also crashes when a trap runs while a line-init or line-finish hook makes a nested `zle` call, as `add-zle-hook-widget` does, and the plugin installs such hooks for focus reporting. Test shells do not inherit `TERM_PROGRAM`, `TMUX` or `STY`, so focus reporting is on only in the tests that set them
-- **Git detection**: Monitors `.git/index`, `.git/HEAD`, `.git/refs`, `.git/info/exclude`, working directory
-- **Gitignore integration**: Respects ignore patterns, restarts watcher when `.gitignore` changes
-- **Process management**: Clean job control (`&!`) and cleanup via `zshexit_functions`; after a terminating signal, the reader subprocess reaps fswatch. A subshell that calls `exit` runs the shell's exit hooks, so background subshells clear them or never call `exit`. zsh does not restart a write that a signal interrupts, so a child exiting while zle draws the prompt loses it: the plugin reaps what it kills before returning (`_gpw_reap`), and the archived lookup job outlives its answer until the handler acknowledges it with `SIGUSR1`
-- **Archived remote lookup** (opt-in via `zstyle ':git-prompt-watcher:archived' enabled yes`): a `precmd` hook (`_gpw_archived_poll`) compares a fork-free signature of HEAD and the Git configuration files' metadata, and on a change runs `_gpw_archived_job` in a process substitution watched with `zle -F`. The job resolves the branch's remote and runs `gh api`; the handler exports `GIT_PROMPT_WATCHER_ARCHIVED` and redraws through `_gpw_redraw`. Fd handlers are never added or removed from signal traps; zsh documents removing one from a trap as unpredictable
+- **Public interface**: `git-prompt-watcher_plugin_unload` (Zsh Plugin Standard), re-sourcing (which unloads the loaded copy first), the `':git-prompt-watcher:archived' enabled` zstyle and the exported `GIT_PROMPT_WATCHER_ARCHIVED`, all described in the README. Everything named `_gpw_*` is private: only the plugin, its tests and its benchmarks use it. Anything another project needs from the plugin becomes a documented public interface with a name that has no `_` prefix
+- **No signals, no traps**: the plugin defines no traps and nothing signals the shell. zsh runs a trap as soon as its signal arrives whenever it is not queueing signals, including while zle draws the prompt, and a `reset-prompt` from there loses output or crashes zsh 5.9; zsh 5.9 also crashes when a trap runs while a line-init or line-finish hook makes a nested `zle` call, as `add-zle-hook-widget` does for focus reporting. Work that must happen while the shell is idle goes through the `zle -F -w` handler `_gpw_on_output`, which runs only while zle waits for input and, being a widget, can redraw. After its first run `$LASTWIDGET` names the handler itself, so it keeps the last widget before it in `_gpw_last_widget` to avoid redrawing over a completion list or search; each run of the handler still breaks a widget that continues from the previous one, such as `up-line-or-beginning-search`
+- **Helper process**: only an interactive shell with zle starts one, for each repository it enters, from the chpwd hook `_gpw_chpwd` (and from `precmd` when the archived zstyle has changed): `exec {fd}< <(exec zsh -f -- helper $$ FLAG)`, reading the `pid PID` line synchronously with `sysread`, which unlike `read -t` a signal the user traps does not cut short. Being a fresh `zsh -f`, the helper inherits none of the user's options, traps, functions or hooks. It owns fswatch (its child), rebuilds the filter and restarts fswatch when an ignore file changes, discarding the batches the old one had queued (fswatch can write the batches of one change back to back, and each would restart it again), runs the archived lookup, and writes `fswatch PID`, `redraw`, `archived STATUS GENERATION [REMOTE]` and `error MESSAGE` lines. It contains no process substitutions: one started from the helper stops on SIGTTOU or SIGTTIN when the shell runs the helper from its terminal. It runs from the top of the work tree, so a directory the shell was in cannot disappear from under it. It waits with `read -t`, which a trapped signal interrupts (`zselect` and `sysread -t` run out their timeout), and polls every 0.1 s while a lookup runs, because gh's exit does not wake it. Its slow git calls run as background jobs that it waits for, so that SIGTERM ends the wait at once, which a command substitution would delay until git returned
+- **Process lifetime**: the shell's only child from the plugin is the helper. zsh does not restart a write that a signal interrupts, so a child exiting while zle draws the prompt loses it to SIGCHLD: `_gpw_stop` sends SIGTERM, reads the pipe to end of file and spins on `kill -0` until zsh has reaped the helper before it returns. The helper kills fswatch and gh and removes its temporary directory on SIGTERM, when fswatch exits, and when it finds the shell gone (checked once a second), which covers a shell killed by a signal, where no exit hook runs. `precmd` reads output that arrived during a command without redrawing, splitting it in one step because a long command leaves thousands of lines and cutting them off one at a time is quadratic; a closed or failed descriptor tears the helper down, which on macOS (where zle uses `select`, and a closed descriptor stops every handler until the next key) happens at the next prompt
+- **Plugin functions**: the entry points that do real work (`_gpw_chpwd`, `_gpw_precmd`, `_gpw_on_output`, `_gpw_start`, `_gpw_stop` and the unload function) start with `emulate -L zsh; trap - ZERR`, so the user's options and ZERR trap do not apply inside them or what they call; `LOCAL_TRAPS` restores the trap on return. The top level of the plugin runs under the user's options, so it avoids syntax they change, such as `$+functions[name]` under `KSH_ARRAYS`. zsh runs chpwd and zshexit hooks in subshells too, so those hooks check `ZSH_SUBSHELL`
+- **Git detection**: Monitors `.git/index`, `.git/HEAD`, `.git/refs`, `.git/info/exclude`, the working directory, and with the archived lookup on, the Git configuration files
+- **Archived remote lookup** (opt-in via `zstyle ':git-prompt-watcher:archived' enabled yes`): after each batch the helper compares a signature of HEAD and the Git configuration files' metadata, and on a change resolves the branch's remote and runs `gh api` in the background, caching answers for the visit. The handler exports `GIT_PROMPT_WATCHER_ARCHIVED` and redraws when it changes
+- Test shells do not inherit `TERM_PROGRAM`, `TMUX` or `STY`, so focus reporting is on only in the tests that set them
 
 ## Test Infrastructure (`tests/git_prompt_watcher_tests.rs`)
 
@@ -76,7 +78,7 @@ Uses modern Rust testing with these key dependencies:
 - **expectrl**: Shell interaction testing (Rust pexpect equivalent)
 - **git2**: Git repository manipulation
 - **sysinfo**: Process monitoring and management
-- **nix**: POSIX signal handling
+- **nix**: POSIX signals for process control in tests
 - **tempfile**: Isolated test environments
 
 ## Test Categories
@@ -85,7 +87,7 @@ Uses modern Rust testing with these key dependencies:
 2. **File monitoring**: Change detection, gitignore respect, watcher restarts
 3. **Git operations**: Staging, commits, branch switches, repository changes
 4. **Security**: Command injection prevention, malicious gitignore handling, malicious remote URLs and remote names
-5. **Signal delivery**: Prompt update mechanisms, signal handling safety
+5. **Prompt updates**: Redraw delivery, focus deferral, the plugin's public interface
 6. **Archived remote lookup**: A stub `gh` on `PATH` answers by repository name, so no test reaches the network
 
 # Security Considerations
@@ -93,7 +95,7 @@ Uses modern Rust testing with these key dependencies:
 The codebase includes extensive security testing:
 
 - Command injection prevention in gitignore pattern processing
-- Safe signal handling to prevent shell interference
+- No signals or traps that could interfere with the shell
 - Malicious input validation (particularly in gitignore files)
 - Process isolation and cleanup to prevent resource leaks
 
@@ -120,7 +122,7 @@ All managed via Cargo:
 
 # Important Notes
 
-- Tests run in **parallel** (via `#[tokio::test]`); each spawns its own isolated zsh child process and signals only that child
+- Tests run in **parallel** (via `#[tokio::test]`); each spawns its own isolated zsh child process and signals only processes it started
 - The project has **no main Rust application code** - only comprehensive test infrastructure
 - Plugin is designed for **oh-my-zsh compatibility** but may work with other zsh frameworks
 - File system monitoring focuses on **git metadata** and **working directory changes** while respecting gitignore
