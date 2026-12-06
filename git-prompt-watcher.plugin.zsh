@@ -321,19 +321,22 @@ _gpw_notify_open() {
     return 0
 }
 
+_gpw_notify_reopen() {
+    local fd=$1
+    zle -F $fd 2>/dev/null
+    # Whichever descriptor was closed makes exec complain about closing it again.
+    { exec {fd}<&- } 2>/dev/null
+    [[ -n $_gpw_idle_fd ]] && { exec {_gpw_idle_fd}<&- } 2>/dev/null
+    _gpw_notify_fd="" _gpw_idle_fd="" _gpw_restart_pending=0
+    _start_git_watcher || :
+}
+
 _gpw_notify_handler() {
     local data
     if [[ -n ${2-} ]]; then
-        local fd=$1
         # zle calls a handler again at once for as long as its descriptor reports
         # an error, which spins the shell.
-        zle -F $fd
-        # Whichever descriptor was closed behind the plugin's back makes exec
-        # complain about closing it again.
-        { exec {fd}<&- } 2>/dev/null
-        [[ -n $_gpw_idle_fd ]] && { exec {_gpw_idle_fd}<&- } 2>/dev/null
-        _gpw_notify_fd="" _gpw_idle_fd="" _gpw_restart_pending=0
-        _start_git_watcher || :
+        _gpw_notify_reopen $1
         return 0
     fi
     # Every request asks for the same redraw, so one read takes the whole
@@ -351,7 +354,15 @@ _gpw_notify_handler() {
 # A request made while a command ran is satisfied by the prompt about to be
 # drawn. A pending restart stays for the handler to carry out.
 _gpw_notify_drain() {
-    [[ -n $_gpw_notify_fd ]] && (( ! _gpw_restart_pending )) || return 0
+    [[ -n $_gpw_notify_fd ]] || return 0
+    # Where zle watches descriptors with select, as on macOS, a closed one makes
+    # it stop calling every handler until the next key, so the handler never
+    # learns of it.
+    if ! { : <&$_gpw_notify_fd } 2>/dev/null; then
+        _gpw_notify_reopen $_gpw_notify_fd
+        return 0
+    fi
+    (( ! _gpw_restart_pending )) || return 0
     local data
     sysread -i $_gpw_notify_fd -s 65536 data 2>/dev/null || :
 }
