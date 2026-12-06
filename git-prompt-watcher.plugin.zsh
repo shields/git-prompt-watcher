@@ -352,19 +352,22 @@ _gpw_notify_handler() {
 }
 
 # A request made while a command ran is satisfied by the prompt about to be
-# drawn. A pending restart stays for the handler to carry out.
+# drawn. A pending restart goes back into the pipe for the handler to carry out.
 _gpw_notify_drain() {
     [[ -n $_gpw_notify_fd ]] || return 0
     # Where zle watches descriptors with select, as on macOS, a closed one makes
     # it stop calling every handler until the next key, so the handler never
-    # learns of it.
-    if ! { : <&$_gpw_notify_fd } 2>/dev/null; then
+    # learns of it. The probe runs true because under POSIX_BUILTINS a failed
+    # redirection of a special builtin, such as :, abandons the whole hook.
+    if ! { true <&$_gpw_notify_fd } 2>/dev/null; then
         _gpw_notify_reopen $_gpw_notify_fd
         return 0
     fi
-    (( ! _gpw_restart_pending )) || return 0
     local data
     sysread -i $_gpw_notify_fd -s 65536 data 2>/dev/null || :
+    # A SIGUSR2 that arrives before the read leaves its request in the pipe,
+    # which the read takes with the rest, so the pending restart asks again.
+    (( ! _gpw_restart_pending )) || print -nu $_gpw_notify_fd . 2>/dev/null || :
 }
 
 # Redraw from code that runs while zle waits for input, through TRAPUSR1, which

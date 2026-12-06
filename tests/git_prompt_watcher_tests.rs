@@ -1239,6 +1239,77 @@ async fn test_notify_handler_does_not_spin_when_its_pipe_is_closed() -> Result<(
     Ok(())
 }
 
+/// Where zle never calls the handler for a closed pipe, as on macOS, the precmd
+/// hook that drains the pipe finds it and gives the watcher a new one. The hooks
+/// after it still run, even under `POSIX_BUILTINS`, where a failed redirection of
+/// a special builtin abandons the hook.
+async fn closed_pipe_is_replaced_at_the_next_prompt(option: &str) -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let initial = wait_for_fswatch_to_start(&mut child).await?;
+    let hook_log = ctx.temp_dir.path().join("late-hook.log");
+    run_quietly(
+        &mut child,
+        &format!(
+            "{option}; open_fds() {{ local -a open=(/dev/fd/*(N)); print ${{#open}} }}; \
+             late_hook() {{ print -r -- ran >> '{}' }}; precmd_functions+=(late_hook)",
+            hook_log.display()
+        ),
+    )?;
+    let open_before = shell_value(&mut child, "$(open_fds)")?;
+
+    run_quietly(
+        &mut child,
+        &format!(
+            "rm -f '{}'; kill -USR2 $$; zle -F $_gpw_notify_fd; exec {{_gpw_notify_fd}}>&-",
+            hook_log.display()
+        ),
+    )?;
+    assert_eq!(
+        fs::read_to_string(&hook_log).unwrap_or_default(),
+        "ran\n",
+        "A precmd hook after the drain did not run"
+    );
+    wait_for_watcher_restart(&mut child, initial)
+        .await
+        .context("The watcher kept its closed pipe")?;
+    assert_eq!(shell_value(&mut child, "$_gpw_restart_pending")?, "0");
+    assert_eq!(shell_value(&mut child, "$(open_fds)")?, open_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_closed_pipe_is_replaced_at_the_next_prompt() -> Result<()> {
+    closed_pipe_is_replaced_at_the_next_prompt("true").await
+}
+
+#[tokio::test]
+async fn test_closed_pipe_is_replaced_at_the_next_prompt_under_posix_builtins() -> Result<()> {
+    closed_pipe_is_replaced_at_the_next_prompt("setopt POSIX_BUILTINS").await
+}
+
+/// A SIGUSR2 that arrives while the precmd hook drains the pipe leaves its
+/// request there, and the drain takes it with the rest, so the drain has to ask
+/// for the restart again.
+#[tokio::test]
+async fn test_restart_requested_while_the_pipe_drains_still_happens() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let initial = wait_for_fswatch_to_start(&mut child).await?;
+
+    run_quietly(
+        &mut child,
+        "sysread() { if (( _gpw_test_inject )); then _gpw_test_inject=0; kill -USR2 $$; fi; \
+         builtin sysread \"$@\" }; _gpw_test_inject=1",
+    )?;
+    wait_for_watcher_restart(&mut child, initial)
+        .await
+        .context("The restart asked for while the pipe drained never happened")?;
+    Ok(())
+}
+
 /// A shell started by one that loaded the plugin under `ALL_EXPORT` inherits the
 /// numbers of descriptors it does not have.
 #[tokio::test]
