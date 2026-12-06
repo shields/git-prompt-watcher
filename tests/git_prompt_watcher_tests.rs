@@ -365,6 +365,10 @@ precmd() { echo "$PROMPT_MARKER" }
         );
         // Isolate Git configuration using XDG_CONFIG_HOME
         command.env("XDG_CONFIG_HOME", &self.config_home);
+        // The terminal running the tests must not turn on focus reporting.
+        for key in ["TERM_PROGRAM", "TMUX", "STY"] {
+            command.env_remove(key);
+        }
         for (key, value) in env {
             command.env(key, value);
         }
@@ -549,6 +553,20 @@ async fn wait_for_shell_exit_reading(session: &mut OsSession, pid: Pid) -> Resul
         sleep(POLL_INTERVAL).await;
     }
     Err(anyhow!("Shell {pid} did not exit within timeout"))
+}
+
+async fn wait_for_watcher_restart(session: &mut OsSession, old: u32) -> Result<u32> {
+    let start = tokio::time::Instant::now();
+    loop {
+        let pid = get_watcher_pid(session)?;
+        if pid != old && is_fswatch_running(pid) {
+            return Ok(pid);
+        }
+        if start.elapsed() > PROCESS_POLL_TIMEOUT {
+            return Err(anyhow!("The watcher was not restarted"));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 /// Helper function to get watcher PID from shell session (backwards compatibility)
@@ -769,9 +787,12 @@ async fn focus_test_barrier(ctx: &TestContext, child: &mut OsSession) -> Result<
     wait_for_file_contents(&path, "ready\n").await
 }
 
+/// Inside a repository, so that the watcher's zle -F handler, not the trap,
+/// handles the signals these tests send.
 fn focus_test_child(ctx: &TestContext, terminal: &str) -> Result<OsSession> {
+    ctx.create_test_repo()?;
     ctx.get_zsh_child_with(
-        Some(ctx.temp_dir.path()),
+        None,
         false,
         &[
             ("TERM_PROGRAM", terminal),
@@ -808,7 +829,7 @@ async fn test_focus_defers_prompt_updates_without_output() -> Result<()> {
             child.expect("\x1b[?1004h")?;
             let main_keymap = if keymap == "vicmd" { "viins" } else { keymap };
             child.send_line(format!(
-                "functions[TRAPUSR1]+=$'\\nprint -r -- handled >> \"$GPW_TEMP_DIR/focus_signals\"'; bindkey -A {main_keymap} main"
+                "functions[_safe_reset_prompt]=$'print -r -- handled >> \"$GPW_TEMP_DIR/focus_signals\"\\n'$functions[_safe_reset_prompt]; bindkey -A {main_keymap} main"
             ))?;
             child.expect("\x1b[?1004l")?;
             child.expect("\x1b[?1004h")?;
@@ -951,6 +972,284 @@ async fn test_signal_delivery_to_shell() -> Result<()> {
     child.expect(Regex("After signal"))?;
     child.expect(Regex(SHELL_PROMPT))?;
 
+    Ok(())
+}
+
+/// Redraws and restarts run from a zle -F handler, which runs only while zle
+/// waits for input. A signal runs its trap wherever it lands, even while zle
+/// draws the prompt, and a reset-prompt from there loses output or crashes the
+/// shell. So the watcher never signals the shell, and the traps for signals from
+/// outside leave the work to the handler, which zsh does not let a trap add.
+#[tokio::test]
+async fn test_redraws_and_restarts_run_from_zle_handler() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let initial = wait_for_fswatch_to_start(&mut child).await?;
+    let shell = Pid::from_raw(shell_value(&mut child, "$$")?.parse()?);
+    let redraws = ctx.temp_dir.path().join("redraws");
+    let restarts = ctx.temp_dir.path().join("restarts");
+    run_quietly(
+        &mut child,
+        &format!(
+            "functions[_safe_reset_prompt]=\"print -r -- \\${{(j: :)funcstack}} >> '{}'\"$'\\n'$functions[_safe_reset_prompt]; \
+             functions[_start_git_watcher]=\"print -r -- \\${{(j: :)funcstack}} >> '{}'\"$'\\n'$functions[_start_git_watcher]",
+            redraws.display(),
+            restarts.display()
+        ),
+    )?;
+
+    let signals = ctx.temp_dir.path().join("signals");
+    run_quietly(
+        &mut child,
+        &format!(
+            "functions -c TRAPUSR1 _gpw_test_usr1; \
+             TRAPUSR1() {{ (( _gpw_redraw_now )) || print -r -- outside >> '{}'; _gpw_test_usr1 }}",
+            signals.display()
+        ),
+    )?;
+
+    signal::kill(shell, Signal::SIGUSR2)?;
+    wait_for_watcher_restart(&mut child, initial)
+        .await
+        .context("SIGUSR2 did not restart the watcher")?;
+    let restarts = fs::read_to_string(restarts)?;
+    assert!(
+        !restarts.is_empty()
+            && restarts
+                .lines()
+                .all(|line| line.contains("_gpw_notify_handler")),
+        "{restarts:?}"
+    );
+    let handlers = ctx.temp_dir.path().join("fd-handlers");
+    run_quietly(&mut child, &format!("zle -F -L > '{}'", handlers.display()))?;
+    let handlers = fs::read_to_string(handlers)?;
+    assert_eq!(
+        handlers.matches("_gpw_notify_handler").count(),
+        1,
+        "{handlers:?}"
+    );
+
+    for cause in ["change", "signal"] {
+        if redraws.exists() {
+            fs::remove_file(&redraws)?;
+        }
+        if cause == "signal" {
+            signal::kill(shell, Signal::SIGUSR1)?;
+        }
+        let start = tokio::time::Instant::now();
+        let mut writes = 0;
+        let logged = loop {
+            // The restarted fswatch may not watch the tree yet, so keep changing it.
+            if cause == "change" && start.elapsed() >= WATCHER_RESTART_TIME * writes {
+                writes += 1;
+                fs::write(
+                    ctx.test_repo_path.join("changed.txt"),
+                    format!("{writes}\n"),
+                )?;
+            }
+            read_pending_output(&mut child)?;
+            match fs::read_to_string(&redraws) {
+                Ok(contents) if !contents.is_empty() => break contents,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if start.elapsed() > PROCESS_POLL_TIMEOUT {
+                return Err(anyhow!("The {cause} did not redraw the prompt"));
+            }
+            sleep(POLL_INTERVAL).await;
+        };
+        assert!(
+            logged
+                .lines()
+                .all(|line| line.contains("_gpw_notify_handler")),
+            "{cause}: {logged:?}"
+        );
+        if cause == "change" {
+            assert!(!signals.exists(), "The watcher signalled the shell");
+        }
+    }
+    Ok(())
+}
+
+fn log_redraws(path: &Path) -> String {
+    format!(
+        "functions[_safe_reset_prompt]=\"print -r -- redraw >> '{}'\"$'\\n'$functions[_safe_reset_prompt]",
+        path.display()
+    )
+}
+
+/// Requests that pile up while a widget runs all ask for the same redraw, so
+/// however many there are, the handler redraws once.
+#[tokio::test]
+async fn test_a_backlog_of_redraw_requests_redraws_once() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(
+        &mut child,
+        &format!(
+            "{}; backlog() {{ print -nu $_gpw_notify_fd -- ${{(l:12288::.:)}} }}; \
+             bindkey -e; zle -N backlog; bindkey '^]' backlog",
+            log_redraws(&redraws)
+        ),
+    )?;
+
+    child.send("\x1d")?;
+    let start = tokio::time::Instant::now();
+    while !redraws.exists() {
+        read_pending_output(&mut child)?;
+        if start.elapsed() > PROCESS_POLL_TIMEOUT {
+            return Err(anyhow!("The backlog did not redraw the prompt"));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    sleep(SIGNAL_PROCESSING_TIME).await;
+    read_pending_output(&mut child)?;
+    let logged = fs::read_to_string(&redraws)?;
+    assert_eq!(logged.lines().count(), 1, "{logged:?}");
+    Ok(())
+}
+
+/// What was requested while a command ran is on the prompt drawn once it ends,
+/// so redrawing that prompt for it is a repeat.
+#[tokio::test]
+async fn test_requests_made_during_a_command_do_not_redraw_the_next_prompt() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    let shell = shell_pid(&mut child)?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(&mut child, &log_redraws(&redraws))?;
+
+    run_quietly(&mut child, "print -nu $_gpw_notify_fd .")?;
+    sleep(SIGNAL_PROCESSING_TIME).await;
+    read_pending_output(&mut child)?;
+    assert!(
+        !redraws.exists(),
+        "A request made during a command redrew the next prompt"
+    );
+
+    // Control: the same log records a redraw made at the prompt.
+    signal::kill(shell, Signal::SIGUSR1)?;
+    let start = tokio::time::Instant::now();
+    while !redraws.exists() {
+        read_pending_output(&mut child)?;
+        if start.elapsed() > PROCESS_POLL_TIMEOUT {
+            return Err(anyhow!("SIGUSR1 did not redraw the prompt"));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+    Ok(())
+}
+
+/// A restart that a signal asks for during a command waits for the zle -F
+/// handler, which runs once zle waits for input again.
+#[tokio::test]
+async fn test_restart_requested_during_a_command_happens_afterwards() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let initial = wait_for_fswatch_to_start(&mut child).await?;
+
+    run_quietly(&mut child, "kill -USR2 $$")?;
+    wait_for_watcher_restart(&mut child, initial)
+        .await
+        .context("The restart asked for during a command never happened")?;
+    Ok(())
+}
+
+/// A zle -F handler, unlike a trap, does not keep the user's ZERR trap from
+/// running for each failing statement of the restart it carries out, such as the
+/// query for a global gitignore that is not set.
+#[tokio::test]
+async fn test_restart_for_a_signal_never_runs_the_users_zerr_trap() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let log = ctx.temp_dir.path().join("zerr.log");
+    let prelude = format!(
+        "TRAPZERR() {{ print -r -- \"status $? in ${{funcstack[2,-1]}}\" >> \"{}\" }}\n",
+        log.display()
+    );
+    let mut child =
+        ctx.get_zsh_child_with(None, false, &[("GIT_CONFIG_GLOBAL", "/dev/null")], &prelude)?;
+    let initial = wait_for_fswatch_to_start(&mut child).await?;
+    let shell = shell_pid(&mut child)?;
+
+    signal::kill(shell, Signal::SIGUSR2)?;
+    wait_for_watcher_restart(&mut child, initial)
+        .await
+        .context("SIGUSR2 did not restart the watcher")?;
+
+    assert!(
+        !log.exists(),
+        "The restart ran the user's ZERR trap: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// zle calls a handler again at once for as long as its descriptor reports an
+/// error, so one whose pipe is closed has to go, and the watcher has to get a new
+/// pipe. The new pipe replaces the old one outright: nothing of it stays open,
+/// and the restart it makes answers a restart that was waiting.
+#[tokio::test]
+async fn test_notify_handler_does_not_spin_when_its_pipe_is_closed() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let initial = wait_for_fswatch_to_start(&mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(
+        &mut child,
+        &format!(
+            "{}; open_fds() {{ local -a open=(/dev/fd/*(N)); print ${{#open}} }}",
+            log_redraws(&redraws)
+        ),
+    )?;
+    let open_before = shell_value(&mut child, "$(open_fds)")?;
+
+    run_quietly(&mut child, "kill -USR2 $$; exec {_gpw_notify_fd}>&-")?;
+    wait_for_watcher_restart(&mut child, initial)
+        .await
+        .context("The watcher kept its closed pipe")?;
+    sleep(SIGNAL_PROCESSING_TIME).await;
+    read_pending_output(&mut child)?;
+    assert!(
+        !redraws.exists(),
+        "The handler redrew the prompt for its closed pipe: {}",
+        fs::read_to_string(&redraws)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    );
+    assert_eq!(shell_value(&mut child, "$_gpw_restart_pending")?, "0");
+    assert_eq!(shell_value(&mut child, "$(open_fds)")?, open_before);
+    Ok(())
+}
+
+/// A shell started by one that loaded the plugin under `ALL_EXPORT` inherits the
+/// numbers of descriptors it does not have.
+#[tokio::test]
+async fn test_pipe_descriptors_from_the_environment_are_ignored() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child_with(
+        None,
+        false,
+        &[("_gpw_notify_fd", "14"), ("_gpw_idle_fd", "15")],
+        "",
+    )?;
+    wait_for_fswatch_to_start(&mut child).await?;
+
+    let handlers = ctx.temp_dir.path().join("fd-handlers");
+    run_quietly(&mut child, &format!("zle -F -L > '{}'", handlers.display()))?;
+    let handlers = fs::read_to_string(handlers)?;
+    assert!(handlers.contains("_gpw_notify_handler"), "{handlers:?}");
     Ok(())
 }
 
@@ -1529,7 +1828,10 @@ async fn test_watcher_reaped_when_shell_dies_while_stopping_it() -> Result<()> {
     let watcher = Pid::from_raw(i32::try_from(watcher_pid)?);
     let reader: i32 = shell_value(&mut child, "$_git_prompt_reader_pid")?.parse()?;
 
-    child.send_line("functions[_gpw_kill_if_child]+=$'\\nkill -KILL $$'; _stop_git_watcher")?;
+    child.send_line(
+        "functions -c _gpw_kill_if_child _gpw_test_kill; \
+         _gpw_kill_if_child() { _gpw_test_kill \"$@\"; kill -KILL $$ }; _stop_git_watcher",
+    )?;
     wait_for_shell_exit_reading(&mut child, shell).await?;
 
     // Where nothing reaps orphans, as under Docker's PID 1, a killed fswatch
@@ -1546,6 +1848,39 @@ async fn test_watcher_reaped_when_shell_dies_while_stopping_it() -> Result<()> {
     wait_for_shell_exit(Pid::from_raw(reader))
         .await
         .context("The reader should exit once the shell is gone")?;
+    Ok(())
+}
+
+/// A reader that is terminated skips its cleanup, so a shell killed right after
+/// it signals the reader must already have removed the temporary files.
+#[tokio::test]
+async fn test_temporary_files_removed_when_shell_dies_after_signalling_reader() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let shell = shell_pid(&mut child)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    let pipe_dir = PathBuf::from(shell_value(&mut child, "$_git_prompt_pipe_dir")?);
+    let filter_file = PathBuf::from(shell_value(&mut child, "$_git_prompt_filter_file")?);
+    assert!(pipe_dir.exists() && filter_file.exists());
+
+    child.send_line(
+        "functions -c _gpw_kill_if_child _gpw_test_kill; \
+         _gpw_kill_if_child() { _gpw_test_kill \"$@\"; [[ $2 == TERM ]] && kill -KILL $$ }; \
+         _stop_git_watcher",
+    )?;
+    wait_for_shell_exit_reading(&mut child, shell).await?;
+    drop(child);
+
+    let start = tokio::time::Instant::now();
+    while pipe_dir.exists() || filter_file.exists() {
+        if start.elapsed() > PROCESS_POLL_TIMEOUT {
+            let _ = fs::remove_dir_all(&pipe_dir);
+            let _ = fs::remove_file(&filter_file);
+            return Err(anyhow!("The temporary files outlived the shell"));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
     Ok(())
 }
 
@@ -2562,11 +2897,16 @@ async fn wait_for_archived_status(session: &mut OsSession, status: &str) -> Resu
     wait_for_archived(session, status, 1, &mut String::new()).await
 }
 
-/// Read through a file because a pipe would run the builtin in a subshell.
+/// The archived lookup's fd handlers, leaving out the watcher's redraw channel,
+/// which lasts as long as the shell. Read through a file because a pipe would
+/// run the builtin in a subshell.
 fn fd_handlers(ctx: &TestContext, session: &mut OsSession) -> Result<String> {
     let path = ctx.temp_dir.path().join("fd-handlers");
     run_quietly(session, &format!("zle -F -L > '{}'", path.display()))?;
-    Ok(fs::read_to_string(path)?)
+    Ok(fs::read_to_string(path)?
+        .split_inclusive('\n')
+        .filter(|line| !line.trim_end().ends_with(" _gpw_notify_handler"))
+        .collect())
 }
 
 #[tokio::test]
@@ -3545,6 +3885,155 @@ async fn test_plugin_never_runs_the_users_zerr_trap() -> Result<()> {
     Ok(())
 }
 
+/// gh fails for a repository it cannot find, and its status must not reach the
+/// user's ZERR trap, whether the lookup runs where its spawn keeps that trap out
+/// or in a plain subshell.
+#[tokio::test]
+async fn test_failed_archived_lookup_never_runs_the_users_zerr_trap() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/missing.git")?;
+    let branch = current_branch(&repo)?;
+    set_config(&repo, &format!("branch.{branch}.remote"), "origin")?;
+    let log = ctx.temp_dir.path().join("zerr.log");
+    let prelude = format!(
+        "{}TRAPZERR() {{ print -r -- \"status $? in ${{funcstack[2,-1]}}\" >> \"{}\" }}\n",
+        archived_prelude(&ctx)?,
+        log.display()
+    );
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+
+    wait_for_archived_status(&mut child, "unknown").await?;
+    run_quietly(
+        &mut child,
+        "( _gpw_archived_query </dev/null >/dev/null 2>&1 )",
+    )?;
+    assert!(
+        !log.exists(),
+        "The lookup ran the user's ZERR trap: {}",
+        fs::read_to_string(&log).unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Without MONITOR the lookup leads no process group, so stopping it signals
+/// only the lookup itself, which has to pass that on to gh.
+#[tokio::test]
+async fn test_superseded_archived_lookup_is_killed_without_monitor() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+    let prelude = format!("{}unsetopt monitor\n", archived_prelude(&ctx)?);
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
+
+    change_directory(&mut child, &outside)?;
+    wait_for_shell_exit(gh)
+        .await
+        .context("Leaving the repository should kill its lookup")?;
+    Ok(())
+}
+
+/// A child that exits while zle draws the prompt interrupts the write, which
+/// zsh does not restart, and the prompt is lost. So the lookup outlives its
+/// answer until zle, idle at last, acknowledges it, and is reaped before the
+/// answer takes effect.
+#[tokio::test]
+async fn test_archived_lookup_exits_only_once_zle_acknowledges_it() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+
+    let mut child = archived_child(&ctx, Some(&outside), false)?;
+    let reaped = ctx.temp_dir.path().join("job-state");
+    run_quietly(
+        &mut child,
+        &format!(
+            "functions -c _gpw_archived_finish _gpw_test_finish; \
+             _gpw_archived_finish() {{ kill -0 $pid 2>/dev/null && print -r -- alive >> '{0}' \
+             || print -r -- reaped >> '{0}'; _gpw_test_finish \"$@\" }}",
+            reaped.display()
+        ),
+    )?;
+    child.send_line(format!(
+        "cd '{}'; _gpw_archived_poll; \
+         until [[ -s $GPW_TEMP_DIR/gh-calls.log ]]; do sleep 0.01; done; sleep 0.3; \
+         _gpw_archived_take_pid; kill -0 $_gpw_archived_pid && print -r -- \"@@J\"\"OB:$_gpw_archived_pid:\"",
+        ctx.test_repo_path.display()
+    ))?;
+    let found = child.expect(Regex(r"@@JOB:(\d+):"))?;
+    let job: i32 = String::from_utf8_lossy(found.get(1).context("No lookup PID")?).parse()?;
+    child.expect(Regex(SHELL_PROMPT))?;
+
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    assert!(!process_running(Pid::from_raw(job))?);
+    assert_eq!(
+        fs::read_to_string(reaped)?.trim(),
+        "reaped",
+        "The lookup should be reaped before its answer takes effect"
+    );
+    Ok(())
+}
+
+/// A SIGUSR1 meant for the shell reaches the lookup too when it is broadcast to
+/// every zsh, and must neither end the lookup before gh answers nor count as the
+/// acknowledgement.
+#[tokio::test]
+async fn test_stray_signal_does_not_end_the_lookup_before_gh_answers() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let mut child = archived_child(&ctx, None, false)?;
+    wait_for_gh_event(&ctx, &mut child, "start").await?;
+    wait_for_lookup_pid(&mut child).await?;
+    let job = Pid::from_raw(shell_value(&mut child, "$_gpw_archived_pid")?.parse()?);
+
+    signal::kill(job, Signal::SIGUSR1)?;
+    sleep(SIGNAL_PROCESSING_TIME).await;
+    assert!(
+        process_running(job)?,
+        "A stray SIGUSR1 ended the lookup while gh ran"
+    );
+
+    release_gh(&ctx)?;
+    let state = wait_for_archived_status(&mut child, "archived").await?;
+    assert_eq!(state.var.as_deref(), Some("origin"));
+    Ok(())
+}
+
+/// Signals meant for the shell reach the lookup too when they are broadcast to
+/// every zsh. They must not end the lookup's wait for gh, or stopping the lookup
+/// without MONITOR could not pass the stop on to gh.
+#[tokio::test]
+async fn test_stray_signals_do_not_keep_a_stopped_lookup_from_killing_gh() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    set_remote(&repo, "origin", "https://github.com/acme/gated.git")?;
+    let outside = ctx.temp_dir.path().join("non_git");
+    fs::create_dir_all(&outside)?;
+    let prelude = format!("{}unsetopt monitor\n", archived_prelude(&ctx)?);
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    let gh = wait_for_gh_event(&ctx, &mut child, "start").await?;
+    wait_for_lookup_pid(&mut child).await?;
+    let job = Pid::from_raw(shell_value(&mut child, "$_gpw_archived_pid")?.parse()?);
+
+    for stray in [Signal::SIGUSR1, Signal::SIGUSR2] {
+        signal::kill(job, stray)?;
+    }
+    sleep(SIGNAL_PROCESSING_TIME).await;
+
+    change_directory(&mut child, &outside)?;
+    wait_for_shell_exit(gh)
+        .await
+        .context("Stopping the lookup after stray signals should kill its gh")?;
+    Ok(())
+}
+
 /// No precmd follows a cd made by a widget, so the chpwd hook has to start the
 /// lookup itself.
 #[tokio::test]
@@ -3589,10 +4078,9 @@ async fn test_stopping_an_exited_lookup_never_runs_the_users_zerr_trap() -> Resu
     run_quietly(
         &mut child,
         "functions -c _gpw_ppid_of _gpw_test_ppid_of; \
-         _gpw_ppid_of() { _gpw_test_ppid_of \"$@\"; : > \"$GPW_TEMP_DIR/gh-release\"; sleep 0.5 }",
+         _gpw_ppid_of() { _gpw_test_ppid_of \"$@\"; kill -KILL -- -$1; sleep 0.5 }",
     )?;
     run_quietly(&mut child, "_gpw_archived_cancel")?;
-    wait_for_gh_event(&ctx, &mut child, "answering").await?;
 
     assert!(
         !log.exists(),
