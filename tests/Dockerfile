@@ -32,6 +32,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY tests/ ./tests/
 COPY git-prompt-watcher.plugin.zsh ./
+COPY libexec/ ./libexec/
 COPY justfile ./
 
 CMD ["just", "ci"]

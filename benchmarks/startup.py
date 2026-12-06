@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # Copyright 2026 Michael Shields. Licensed under the Apache License, Version 2.0.
-"""Measure the synchronous cost of sourcing the plugin at shell startup."""
+"""Measure the synchronous cost of sourcing the plugin in an interactive shell."""
 
 import argparse
 import collections
-import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -13,12 +12,13 @@ import math
 import os
 import platform
 import shutil
-import signal
 import statistics
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
+
+import ptyshell
 
 HERE = Path(__file__).resolve().parent
 
@@ -107,42 +107,24 @@ def sample(
     """Source the plugin once in a fresh shell; return its cost and components."""
     trace = temp / "trace.tsv"
     trace.write_text("")
-    # Regular output files prevent a leaked background writer from keeping the
-    # parent blocked. A dedicated process group bounds failure cleanup.
-    with (
-        tempfile.TemporaryFile(mode="w+") as stdout,
-        tempfile.TemporaryFile(mode="w+") as stderr,
-    ):
-        child = subprocess.Popen(
-            [
-                "zsh",
-                "-f",
-                str(HERE / "startup.zsh"),
-                str(plugin),
-                mode,
-                str(scenario.start),
-                str(int(scenario.expect_watcher)),
-                str(trace),
-            ],
-            cwd=temp,
-            env=scenario.env,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-        )
-        try:
-            child.wait(timeout=timeout)
-        finally:
-            # This group contains only the benchmark shell and its descendants.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
-        stdout.seek(0)
-        stderr.seek(0)
-        if child.returncode:
-            message = f"{mode} failed ({child.returncode}): {stderr.read()}"
-            raise RuntimeError(message)
-        lines = stdout.read().split()
+    result = temp / "result.txt"
+    result.write_text("")
+    output = ptyshell.run_interactive(
+        HERE / "startup.zsh",
+        [
+            str(plugin),
+            mode,
+            str(scenario.start),
+            str(int(scenario.expect_watcher)),
+            str(trace),
+            str(result),
+        ],
+        cwd=temp,
+        env=scenario.env,
+        timeout=timeout,
+    )
+    ptyshell.check_clean(output, temp)
+    lines = result.read_text().split()
     if len(lines) != 1:
         message = f"{mode}: expected one sample, got {lines!r}"
         raise RuntimeError(message)
@@ -263,6 +245,9 @@ def main() -> None:
         if not shutil.which(tool):
             parser.error(f"required executable not found: {tool}")
     plugin = args.plugin.resolve(strict=True)
+    helper = plugin.parent / "libexec" / "git-prompt-watcher-helper.zsh"
+    if not helper.is_file():
+        parser.error(f"the plugin's helper process is missing: {helper}")
     env = os.environ.copy()
     # Repository discovery should depend on the start directory alone, even
     # when the benchmark is launched from a Git tool.
@@ -275,6 +260,7 @@ def main() -> None:
         "platform": platform.platform(),
         "plugin": str(plugin),
         "plugin_sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
+        "helper_sha256": hashlib.sha256(helper.read_bytes()).hexdigest(),
         "zsh": run(["zsh", "--version"]),
         "git": run(["git", "--version"]),
         "fswatch": run(["fswatch", "--version"]).splitlines()[0],
@@ -284,14 +270,15 @@ def main() -> None:
     }
     print(f"{report['platform']}; {report['zsh']}; {report['fswatch']}", flush=True)
     print(
-        "Milliseconds to source the plugin in a fresh zsh"
-        " (shell startup and exit excluded).",
+        "Milliseconds to source the plugin in a fresh interactive zsh on a pty"
+        " (shell startup and exit excluded; helper work after its first line"
+        " is asynchronous and not included).",
         flush=True,
     )
     with tempfile.TemporaryDirectory(prefix="gpw-bench-") as directory:
         temp = Path(directory).resolve()
-        # Keep watcher-created temporary files inside the fixture lifetime where
-        # mktemp honors TMPDIR.
+        # The helper creates its gpw.* directory under TMPDIR; keeping that
+        # inside the fixture lifetime also lets a leftover be detected.
         env["TMPDIR"] = str(temp)
         outside = temp / "outside"
         outside.mkdir()

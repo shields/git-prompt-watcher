@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 Michael Shields. Licensed under the Apache License, Version 2.0.
-"""Measure synchronous worktree cd overhead using only Python's standard library."""
+"""Measure synchronous worktree cd overhead in an interactive shell."""
 
 import argparse
 import collections
@@ -11,22 +11,26 @@ import math
 import os
 import platform
 import shutil
-import signal
 import statistics
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
+
+import ptyshell
 
 HERE = Path(__file__).resolve().parent
 
 
-def run(argv, *, cwd=None, env=None):
+def run(
+    argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None
+) -> str:
     return subprocess.run(
         argv, cwd=cwd, env=env, check=True, text=True, capture_output=True
     ).stdout.strip()
 
 
-def summary(values):
+def summary(values: list[float]) -> dict[str, float]:
     ordered = sorted(values)
     return {
         "n": len(values),
@@ -36,7 +40,7 @@ def summary(values):
     }
 
 
-def fixture(base, ignored_files, env):
+def fixture(base: Path, ignored_files: int, env: dict[str, str]) -> tuple[Path, Path]:
     """Two linked worktrees, with ignored dependency trees in each."""
     repo = base / "main"
     repo.mkdir(parents=True)
@@ -75,57 +79,47 @@ def fixture(base, ignored_files, env):
     return trees
 
 
-def measure(plugin, mode, trees, iterations, warmup, env, temp, timeout):
+def measure(
+    plugin: Path,
+    mode: str,
+    trees: tuple[Path, Path],
+    iterations: int,
+    warmup: int,
+    env: dict[str, str],
+    temp: Path,
+    timeout: int,
+) -> dict[str, Any]:
     trace = temp / "trace.tsv"
     trace.write_text("")
-    # Regular output files prevent a leaked background writer from keeping
-    # communicate() blocked. A dedicated process group bounds failure cleanup.
-    with (
-        tempfile.TemporaryFile(mode="w+") as stdout,
-        tempfile.TemporaryFile(mode="w+") as stderr,
-    ):
-        child = subprocess.Popen(
-            [
-                "zsh",
-                "-f",
-                str(HERE / "worktree-switch.zsh"),
-                str(plugin),
-                mode,
-                *map(str, trees),
-                str(iterations),
-                str(warmup),
-                str(trace),
-            ],
-            cwd=temp,
-            env=env,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
+    results = temp / "result.tsv"
+    results.write_text("")
+    output = ptyshell.run_interactive(
+        HERE / "worktree-switch.zsh",
+        [
+            str(plugin),
+            mode,
+            *map(str, trees),
+            str(iterations),
+            str(warmup),
+            str(trace),
+            str(results),
+        ],
+        cwd=temp,
+        env=env,
+        timeout=timeout,
+    )
+    ptyshell.check_clean(output, temp)
+    samples: list[dict[str, Any]] = []
+    for line in results.read_text().splitlines():
+        index_text, elapsed = line.split()
+        index = int(index_text)
+        samples.append(
+            {
+                "index": index,
+                "destination": str(trees[1] if index % 2 else trees[0]),
+                "seconds": float(elapsed),
+            }
         )
-        try:
-            child.wait(timeout=timeout)
-        finally:
-            # This group contains only the benchmark shell and its descendants.
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
-        stdout.seek(0)
-        stderr.seek(0)
-        if child.returncode:
-            raise RuntimeError(f"{mode} failed ({child.returncode}): {stderr.read()}")
-        samples = []
-        for line in stdout:
-            index, elapsed = line.split()
-            index = int(index)
-            samples.append(
-                {
-                    "index": index,
-                    "destination": str(trees[1] if index % 2 else trees[0]),
-                    "seconds": float(elapsed),
-                }
-            )
     if len(samples) != iterations * 2:
         raise RuntimeError(
             f"{mode}: expected {iterations * 2} samples, got {len(samples)}"
@@ -146,10 +140,12 @@ def measure(plugin, mode, trees, iterations, warmup, env, temp, timeout):
     }
     if mode == "profile":
         # Sum repeated commands within a switch, then summarize per-switch cost.
-        totals = collections.defaultdict(lambda: collections.defaultdict(float))
+        totals: dict[str, dict[int, float]] = collections.defaultdict(
+            lambda: collections.defaultdict(float)
+        )
         for line in trace.read_text().splitlines():
-            index, label, elapsed = line.split("\t")
-            totals[label][int(index)] += float(elapsed)
+            switch, label, elapsed = line.split("\t")
+            totals[label][int(switch)] += float(elapsed)
         result["components"] = {
             label: summary(list(values.values())) for label, values in totals.items()
         }
@@ -157,21 +153,21 @@ def measure(plugin, mode, trees, iterations, warmup, env, temp, timeout):
     return result
 
 
-def nonnegative(value):
+def nonnegative(value: str) -> int:
     parsed = int(value)
     if parsed < 0:
         raise argparse.ArgumentTypeError("must be nonnegative")
     return parsed
 
 
-def positive(value):
+def positive(value: str) -> int:
     parsed = nonnegative(value)
     if parsed == 0:
         raise argparse.ArgumentTypeError("must be positive")
     return parsed
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--worktrees",
@@ -200,11 +196,6 @@ def main():
         "--profile", action="store_true", help="add a separate instrumented run"
     )
     parser.add_argument(
-        "--without-find",
-        action="store_true",
-        help="add a diagnostic control bypassing find in older plugin versions",
-    )
-    parser.add_argument(
         "--plugin", type=Path, default=HERE.parent / "git-prompt-watcher.plugin.zsh"
     )
     parser.add_argument(
@@ -217,17 +208,21 @@ def main():
         if not shutil.which(tool):
             parser.error(f"required executable not found: {tool}")
     plugin = args.plugin.resolve(strict=True)
+    helper = plugin.parent / "libexec" / "git-prompt-watcher-helper.zsh"
+    if not helper.is_file():
+        parser.error(f"the plugin's helper process is missing: {helper}")
     env = os.environ.copy()
     # Repository discovery should follow cd, even when called from a Git tool.
     for key in list(env):
         if key.startswith("GIT_"):
             env.pop(key)
     env["GIT_OPTIONAL_LOCKS"] = "0"
-    report = {
-        "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    report: dict[str, Any] = {
+        "date": datetime.datetime.now(datetime.UTC).isoformat(),
         "platform": platform.platform(),
         "plugin": str(plugin),
         "plugin_sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
+        "helper_sha256": hashlib.sha256(helper.read_bytes()).hexdigest(),
         "zsh": run(["zsh", "--version"]),
         "git": run(["git", "--version"]),
         "fswatch": run(["fswatch", "--version"]).splitlines()[0],
@@ -237,14 +232,22 @@ def main():
     }
     print(f"{report['platform']}; {report['zsh']}; {report['fswatch']}", flush=True)
     print(
-        "Milliseconds per cd (shell startup and prompt rendering excluded).", flush=True
+        "Milliseconds per cd in an interactive zsh on a pty (shell startup and"
+        " prompt rendering excluded; helper work after its first line is"
+        " asynchronous and not included).",
+        flush=True,
     )
     with tempfile.TemporaryDirectory(prefix="gpw-bench-") as directory:
         temp = Path(directory).resolve()
-        # Keep every watcher-created temporary file inside the fixture lifetime.
+        # The helper creates its gpw.* directory under TMPDIR; keeping that inside
+        # the fixture lifetime also lets a leftover be detected.
         env["TMPDIR"] = str(temp)
+        cases: list[tuple[str, tuple[Path, Path] | int]] = []
         if args.worktrees:
-            trees = tuple(p.resolve(strict=True) for p in args.worktrees)
+            trees = (
+                args.worktrees[0].resolve(strict=True),
+                args.worktrees[1].resolve(strict=True),
+            )
             git_dirs = [
                 run(["git", "rev-parse", "--absolute-git-dir"], cwd=p, env=env)
                 for p in trees
@@ -261,7 +264,7 @@ def main():
                 parser.error(
                     "--worktrees requires two different worktrees of the same repository"
                 )
-            cases = [("existing worktrees", trees)]
+            cases.append(("existing worktrees", trees))
         else:
             # Synthetic runs should not depend on user hooks, ignores or signing.
             env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
@@ -270,25 +273,23 @@ def main():
             env["GIT_CONFIG_VALUE_0"] = os.devnull
             env["GIT_CONFIG_KEY_1"] = "init.templateDir"
             env["GIT_CONFIG_VALUE_1"] = ""
-            cases = [
+            cases.extend(
                 (f"{count} ignored files/tree", count) for count in args.ignored_files
-            ]
+            )
         for case_index, (label, spec) in enumerate(cases):
             print(f"\n{label}", flush=True)
             trees = (
                 spec
-                if args.worktrees
+                if isinstance(spec, tuple)
                 else fixture(temp / f"case-{case_index}", spec, env)
             )
-            scenario = {
+            scenario: dict[str, Any] = {
                 "name": label,
                 "worktrees": list(map(str, trees)),
                 "results": [],
             }
             report["scenarios"].append(scenario)
             modes = ["off", "on", "same-worktree"]
-            if args.without_find:
-                modes.insert(2, "without-find")
             if args.profile:
                 modes.append("profile")
             for mode in modes:
