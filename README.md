@@ -20,6 +20,7 @@ It solves the problem of slow shell prompts in large Git repositories by avoidin
 
 - **oh-my-zsh**
 - **fswatch** (e.g., `brew install fswatch`)
+- **setsid** or **perl** (Linux distributions usually include `setsid`, and macOS includes `perl`)
 - A prompt that supports `zle reset-prompt` (like Starship, Powerlevel10k, etc.)
 - macOS or Linux
 - **gh**, the GitHub CLI, signed in (optional, for the archived repository indicator)

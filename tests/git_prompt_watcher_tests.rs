@@ -3992,10 +3992,14 @@ async fn test_archived_lookup_skips_non_github_remotes() -> Result<()> {
     Ok(())
 }
 
-/// A directory of links to everything on PATH except gh, which GitHub's
-/// Ubuntu runners install in /usr/bin alongside the tools the plugin needs.
-fn path_without(ctx: &TestContext, program: &str) -> Result<PathBuf> {
-    let dir = ctx.temp_dir.path().join(format!("no-{program}-bin"));
+/// A directory of links to everything on PATH except `programs`, which, like
+/// gh on GitHub's Ubuntu runners, can share /usr/bin with the tools the plugin
+/// needs.
+fn path_without(ctx: &TestContext, programs: &[&str]) -> Result<PathBuf> {
+    let dir = ctx
+        .temp_dir
+        .path()
+        .join(format!("no-{}-bin", programs.join("-")));
     fs::create_dir_all(&dir)?;
     let path = format!(
         "/opt/homebrew/bin:{}",
@@ -4008,7 +4012,10 @@ fn path_without(ctx: &TestContext, program: &str) -> Result<PathBuf> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let link = dir.join(&name);
-            if name != program && !link.exists() && fs::symlink_metadata(&link).is_err() {
+            if !programs.iter().any(|program| name == *program)
+                && !link.exists()
+                && fs::symlink_metadata(&link).is_err()
+            {
                 symlink(entry.path(), link)?;
             }
         }
@@ -4021,7 +4028,7 @@ async fn test_archived_lookup_silent_without_gh() -> Result<()> {
     let ctx = TestContext::new()?;
     let repo = ctx.create_test_repo()?;
     set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
-    let bin = path_without(&ctx, "gh")?;
+    let bin = path_without(&ctx, &["gh"])?;
     let prelude = format!(
         "export PATH='{}'\nzstyle ':git-prompt-watcher:archived' enabled yes\n",
         bin.display()
@@ -5008,15 +5015,23 @@ async fn test_shell_exit_stops_the_helper_and_fswatch() -> Result<()> {
 }
 
 /// With the shell's MONITOR option off, the helper is in the shell's process
-/// group, so Ctrl-C at the prompt or during a command reaches it and fswatch.
-/// fswatch ends on SIGINT even when it is ignored; the helper starts it again.
+/// group, so Ctrl-C at the prompt or during a command reaches it, and it
+/// carries on. fswatch, which handles SIGINT even when it is ignored and on
+/// macOS can deadlock doing so while it starts, is in a group of its own and
+/// never sees it.
 #[tokio::test]
 async fn test_ctrl_c_with_monitor_off_leaves_the_watcher_running() -> Result<()> {
     let ctx = TestContext::new()?;
     let _repo = ctx.create_test_repo()?;
     let mut child = ctx.get_zsh_child_with(None, false, &[], "unsetopt monitor\n")?;
-    wait_for_fswatch_to_start(&mut child).await?;
+    let fswatch = wait_for_fswatch_to_start(&mut child).await?;
     let helper: i32 = shell_value(&mut child, "$_gpw_helper_pid")?.parse()?;
+    let fswatch_group = nix::unistd::getpgid(Some(Pid::from_raw(i32::try_from(fswatch)?)))?;
+    assert_ne!(
+        fswatch_group,
+        nix::unistd::getpgid(Some(shell_pid(&mut child)?))?,
+        "fswatch is in the shell's process group"
+    );
 
     child.send("\x03")?;
     child.expect(Regex(SHELL_PROMPT))?;
@@ -5025,7 +5040,12 @@ async fn test_ctrl_c_with_monitor_off_leaves_the_watcher_running() -> Result<()>
     wait_for_shell_exit_reading(&mut child, job).await?;
     child.expect(Regex(PROMPT_MARKER))?;
 
-    wait_for_fswatch_to_start(&mut child).await?;
+    assert_eq!(
+        get_watcher_pid(&mut child)?,
+        fswatch,
+        "Ctrl-C ended fswatch"
+    );
+    assert!(is_fswatch_running(fswatch), "Ctrl-C ended fswatch");
     wait_until_watching(&ctx, &mut child).await?;
     assert_eq!(
         shell_value(&mut child, "$_gpw_helper_pid")?,
@@ -5516,6 +5536,27 @@ async fn test_fswatch_queue_overflow_restarts_it_and_redraws() -> Result<()> {
     Ok(())
 }
 
+/// fswatch ends with status 0 when a signal asks it to, and the helper starts it
+/// again.
+#[tokio::test]
+async fn test_fswatch_ended_by_a_signal_is_started_again() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let release = ctx.temp_dir.path().join("release");
+    let prelude = failing_fswatch_prelude(&ctx, &release, "", 0)?;
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    let first = wait_for_stand_in_watcher(&mut child, 0).await?;
+    let helper: i32 = shell_value(&mut child, "$_gpw_helper_pid")?.parse()?;
+
+    fs::write(&release, "")?;
+    wait_for_stand_in_watcher(&mut child, first).await?;
+    assert!(
+        process_running(Pid::from_raw(helper))?,
+        "A clean exit of fswatch ended the helper"
+    );
+    Ok(())
+}
+
 /// Any other exit of fswatch is an error, which the shell shows with what
 /// fswatch said.
 #[tokio::test]
@@ -5542,11 +5583,45 @@ async fn test_fswatch_error_is_shown_with_its_message() -> Result<()> {
     Ok(())
 }
 
+/// fswatch runs in a process group of its own, which only setsid or perl can
+/// give it.
+#[tokio::test]
+async fn test_missing_setsid_and_perl_is_reported() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let bin = path_without(&ctx, &["setsid", "perl"])?;
+    let prelude = format!("export PATH='{}'\n", bin.display());
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    child
+        .expect(Regex(
+            "git-prompt-watcher: neither setsid nor perl is installed",
+        ))
+        .context("The shell should say that setsid and perl are missing")?;
+    Ok(())
+}
+
+/// perl gives fswatch its process group when setsid is not there.
+#[tokio::test]
+async fn test_perl_gives_fswatch_a_process_group_without_setsid() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let bin = path_without(&ctx, &["setsid"])?;
+    let prelude = format!("export PATH='{}'\n", bin.display());
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    let fswatch = Pid::from_raw(i32::try_from(wait_for_fswatch_to_start(&mut child).await?)?);
+    assert_eq!(
+        nix::unistd::getpgid(Some(fswatch))?,
+        fswatch,
+        "fswatch leads no process group of its own"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_missing_fswatch_is_reported() -> Result<()> {
     let ctx = TestContext::new()?;
     let _repo = ctx.create_test_repo()?;
-    let bin = path_without(&ctx, "fswatch")?;
+    let bin = path_without(&ctx, &["fswatch"])?;
     let prelude = format!("export PATH='{}'\n", bin.display());
     let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
     child
