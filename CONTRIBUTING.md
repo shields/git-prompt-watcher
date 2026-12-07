@@ -24,7 +24,7 @@ The main test suite is implemented in **Rust** using the `cargo test` framework.
 - **Real shell interaction** using `expectrl` (a Rust equivalent of `pexpect`).
 - **Git operations** with the `git2` crate for repository management.
 - **Process management** using the `sysinfo` crate for `fswatch` monitoring.
-- **Signal handling** with the `nix` crate for `SIGUSR1`/`SIGUSR2` delivery.
+- **Process control** with the `nix` crate, for killing shells and watchers the way terminals and users do.
 - **Security testing**, including malicious `.gitignore` pattern validation.
 - **Starship integration** with custom configuration for prompt testing.
 - **Isolated environments** with temporary directories and automatic cleanup.
@@ -36,8 +36,9 @@ The main test suite is implemented in **Rust** using the `cargo test` framework.
 - Git operations (staging, commits, branch switches, `.gitignore` changes).
 - Repository navigation and watcher persistence.
 - Shell job management and process cleanup.
-- Signal delivery and prompt update mechanisms.
+- Prompt update delivery, focus deferral, and the public unload interface.
 - Security resilience against command injection attacks.
+- The archived repository lookup, against a stub `gh` that answers without network access.
 
 To run the Rust tests:
 

@@ -14,229 +14,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-_git_prompt_watcher_pid=""
-_git_prompt_reader_pid=""
-_git_prompt_pipe_dir=""
-_git_prompt_filter_file=""
-_git_prompt_current_git_dir=""
-_git_prompt_focused=1
-_git_prompt_redraw_pending=0
-_git_prompt_focus_reporting=0
+# The public interface is git-prompt-watcher_plugin_unload, the
+# ':git-prompt-watcher:archived' zstyle and GIT_PROMPT_WATCHER_ARCHIVED; see the
+# README. Everything named _gpw_* is private.
+#
+# The watcher for the current repository is a helper process, which the shell
+# reads through a zle -F handler. That handler runs only while zle waits for
+# input, so it can redraw the prompt; the helper never signals the shell, since
+# zsh runs a trap even while zle draws the prompt, and a redraw from there loses
+# output or crashes the shell.
 
-# Print the parent PID of pid, or nothing if it cannot be determined. Reads from
-# /proc on Linux (no fork, and works without procps) and falls back to ps
-# elsewhere (e.g. macOS, which has no /proc).
-_gpw_ppid_of() {
-    local pid=$1 ppid=""
-    if [[ -r /proc/$pid/stat ]]; then
-        # /proc/<pid>/stat is "pid (comm) state ppid ..."; comm may contain
-        # spaces or ')', so split after the last ')' to find ppid.
-        local stat_line
-        if IFS= read -r stat_line < /proc/$pid/stat 2>/dev/null; then
-            stat_line="${stat_line##*\) }"
-            ppid="${${(s: :)stat_line}[2]}"
-        fi
-    elif (( $+commands[ps] )); then
-        ppid="$(ps -p "$pid" -o ppid= 2>/dev/null)"
-    fi
-    print -r -- "${ppid//[[:space:]]/}"
-}
+(( ${+functions[git-prompt-watcher_plugin_unload]} )) && git-prompt-watcher_plugin_unload
 
-# Send a signal (default KILL) to pid, but only if it is still a direct child of
-# this shell. The PID may have already exited and been recycled, and we must not
-# signal an unrelated process. If the parent PID cannot be determined, signal
-# anyway, as the recycle window is tiny.
-_gpw_kill_if_child() {
-    local pid=$1 sig=${2:-KILL}
-    [[ -n "$pid" ]] || return 0
-    local ppid="$(_gpw_ppid_of "$pid")"
-    [[ -z "$ppid" || "$ppid" == "$$" ]] && kill -"$sig" "$pid" 2>/dev/null
-}
-
-_start_git_watcher() {
-    # Stop any existing watcher first. A plain `kill` (SIGTERM) here would leak
-    # the old process on every restart because fswatch ignores SIGTERM;
-    # _stop_git_watcher sends SIGKILL, which reliably reaps it.
-    _stop_git_watcher
-
-    # One fork answers both questions. --show-toplevel fails where there is no
-    # work tree, as in a bare repository or inside .git, which leaves the git
-    # directory on its own line and the root empty, just as separate calls did.
-    local -a repo_paths=("${(@f)$(git rev-parse --git-dir --show-toplevel 2>/dev/null)}")
-    # The second line is absent without a work tree, so default it rather than
-    # let NO_UNSET abort the function there.
-    local git_dir=${repo_paths[1]} repo_root=${repo_paths[2]-}
-
-    # A path containing a newline splits across lines and would leave both
-    # answers truncated, so verify them and ask again separately when they do
-    # not hold up, since command substitution keeps each answer whole.
-    if [[ -n "$git_dir" ]] && ! [[ -d "$git_dir" && ( -z "$repo_root" || -d "$repo_root" ) ]]; then
-        git_dir=$(git rev-parse --git-dir 2>/dev/null)
-        repo_root=$(git rev-parse --show-toplevel 2>/dev/null)
-    fi
-
-    # Only start a watcher inside a git repository.
-    [[ -n "$git_dir" ]] || return 0
-
-    # Create temporary filter file for fswatch exclude patterns
-    local filter_file=$(mktemp -t gpw-filter.XXXXXX) || return 1
-
-    # Add basic exclude patterns to filter file
-    {
-        echo '.git/objects/.*'
-        echo '.git/logs/.*'
-        git ls-files --others --ignored --exclude-standard --directory 2>/dev/null | sed 's|/$|/.*|'
-    } > "$filter_file"
-
-    # Nested .gitignore files need explicit watches on Linux/inotify.
-    # Let Git enumerate them without scanning ignored build directories,
-    # unrelated nested repositories, or .git on every worktree switch.
-    # An ignored .gitignore can still contain active rules, so include
-    # those files while retaining Git's pruning of ignored parents.
-    local -aU gitignore_files=()
-    local gitignore_file
-
-    if [[ -n "$repo_root" ]]; then
-        local -aU watch_roots=("$repo_root")
-        local watch_root
-        # Registered submodules contribute to the parent repo's status.
-        # foreach visits only checked-out submodules (including nested
-        # ones); NUL delimiters preserve spaces and newlines in paths.
-        if [[ -f "$repo_root/.gitmodules" ]]; then
-            while IFS= read -r -d '' watch_root; do
-                watch_roots+=("$watch_root")
-            done < <(git -C "$repo_root" submodule foreach --quiet --recursive \
-                'printf "%s\0" "$toplevel/$sm_path"' 2>/dev/null)
-        fi
-        for watch_root in "${watch_roots[@]}"; do
-            while IFS= read -r -d '' gitignore_file; do
-                gitignore_file="$watch_root/$gitignore_file"
-                [[ -f "$gitignore_file" ]] && gitignore_files+=("$gitignore_file")
-            done < <(git -C "$watch_root" ls-files --cached --others \
-                --exclude-standard --exclude='!.gitignore' -z \
-                -- ':(glob)**/.gitignore' 2>/dev/null)
-        done
-    fi
-
-    # Add global gitignore if it exists. --path makes git expand a
-    # leading ~ so the -f test below does not silently fail on a path
-    # like ~/.gitignore_global.
-    local global_gitignore=$(git config --global --path core.excludesfile 2>/dev/null)
-    [[ -n "$global_gitignore" && -f "$global_gitignore" ]] && gitignore_files+=("$global_gitignore")
-
-    # Watch git files, working directory, and gitignore files.
-    # Create the named pipe inside a private mktemp directory rather than
-    # via `mktemp -u`, whose predictable name allows a symlink/TOCTOU
-    # attack in the shared temp dir.
-    local pipe_dir=$(mktemp -d -t gpw-pipe.XXXXXX) || { rm -f "$filter_file"; return 1; }
-    local pipe_file="$pipe_dir/pipe"
-    mkfifo "$pipe_file" || { rm -rf "$pipe_dir"; rm -f "$filter_file"; return 1; }
-
-    # Start fswatch in background and get its PID.
-    # --batch-marker makes fswatch print a "NoOp" line after each batch
-    # of events, letting the reader collapse a multi-file change into a
-    # single prompt redraw instead of emitting one signal per file.
-    # Some targets (e.g. .git/index before the first commit) may not
-    # exist yet; fswatch tolerates missing paths and keeps running, so
-    # they are passed unconditionally and start firing once created.
-    fswatch \
-            --batch-marker \
-            --filter-from="$filter_file" \
-            --latency=0.1 \
-            -- \
-            "$git_dir/index" \
-            "$git_dir/HEAD" \
-            "$git_dir/refs" \
-            "$git_dir/info/exclude" \
-            "${gitignore_files[@]}" \
-            "${repo_root:-$PWD}" \
-            </dev/null 2>/dev/null > "$pipe_file" &!
-    local fswatch_pid=$!
-
-    # Start the reader process. fswatch prints the changed paths of a
-    # batch followed by a "NoOp" marker line; the reader sends exactly
-    # one prompt-redraw signal (SIGUSR1) per batch.
-    #
-    # The FIFO is opened read-write (3<>) so the open never blocks: a
-    # read-only open would hang forever if fswatch failed to start (e.g.
-    # an unsupported flag). Because the reader then also holds a write
-    # end, EOF never arrives, so the loop instead runs while the fswatch
-    # process is alive and uses a timed read to poll for its exit.
-    local shell_pid=$$
-    {
-        # Clean up temp files when the reader ends, and exit promptly
-        # when signalled so _stop_git_watcher can reap it with SIGTERM.
-        trap 'rm -rf "$pipe_dir"; rm -f "$filter_file"' EXIT
-        trap 'exit' INT TERM HUP
-
-        while kill -0 "$fswatch_pid" 2>/dev/null; do
-            # Stop if the shell we serve has exited (portable liveness
-            # check; needs no external tools).
-            if ! kill -0 "$shell_pid" 2>/dev/null; then
-                kill -9 "$fswatch_pid" 2>/dev/null
-                break
-            fi
-            # Also stop if that PID was exec'd into a non-zsh process, so
-            # we never signal an unrelated program. Read the command name
-            # from /proc on Linux (no fork, and works without procps) and
-            # fall back to ps elsewhere (e.g. macOS, which has no /proc).
-            # If neither can tell us, skip this refinement rather than
-            # guess and kill a live watcher.
-            local shell_comm=""
-            if [[ -r /proc/$shell_pid/comm ]]; then
-                IFS= read -r shell_comm < /proc/$shell_pid/comm 2>/dev/null
-            elif (( $+commands[ps] )); then
-                shell_comm="$(ps -p "$shell_pid" -o comm= 2>/dev/null)"
-            fi
-            if [[ -n "$shell_comm" && "$shell_comm" != *zsh* ]]; then
-                kill -9 "$fswatch_pid" 2>/dev/null
-                break
-            fi
-
-            IFS= read -r -t 1 line <&3 || continue
-
-            # One redraw per batch: act only on the end-of-batch marker
-            # and ignore the individual path lines that precede it.
-            [[ "$line" == "NoOp" ]] && kill -USR1 "$shell_pid" 2>/dev/null
-        done 3<> "$pipe_file"
-    } &!
-    local reader_pid=$!
-
-    # Track both processes so _stop_git_watcher can reap the reader too;
-    # _git_prompt_watcher_pid is the fswatch PID the tests inspect. Also
-    # record the temp paths so _stop_git_watcher can remove them even if
-    # the reader is killed before its cleanup trap is installed.
-    _git_prompt_watcher_pid=$fswatch_pid
-    _git_prompt_reader_pid=$reader_pid
-    _git_prompt_pipe_dir=$pipe_dir
-    _git_prompt_filter_file=$filter_file
-}
-
-_stop_git_watcher() {
-    # Reap the reader first with SIGTERM so it runs its cleanup trap (removing
-    # the pipe and filter temp files) and stops holding the terminal open; then
-    # SIGKILL fswatch, which ignores SIGTERM. Killing the reader explicitly
-    # (rather than letting it notice fswatch's exit by polling) avoids a delay
-    # of up to one poll interval, which otherwise leaves the watcher holding the
-    # tty after the shell exits. Sending SIGKILL directly also avoids a blocking
-    # sleep that would lag every cd/restart.
-    _gpw_kill_if_child "$_git_prompt_reader_pid" TERM
-    _gpw_kill_if_child "$_git_prompt_watcher_pid" KILL
-    # Remove the temp files here rather than relying solely on the reader's EXIT
-    # trap: the reader may be signalled before that trap is installed (a restart
-    # that stops it immediately after starting it), which would orphan them.
-    [[ -n "$_git_prompt_pipe_dir" ]] && rm -rf "$_git_prompt_pipe_dir" 2>/dev/null
-    [[ -n "$_git_prompt_filter_file" ]] && rm -f "$_git_prompt_filter_file" 2>/dev/null
-    _git_prompt_reader_pid=""
-    _git_prompt_watcher_pid=""
-    _git_prompt_pipe_dir=""
-    _git_prompt_filter_file=""
-}
+typeset -g _gpw_helper=${${(%):-%x}:A:h}/libexec/git-prompt-watcher-helper.zsh
+typeset -g _gpw_git_dir="" _gpw_helper_fd="" _gpw_helper_id="" _gpw_helper_pid="" _gpw_fswatch_pid=""
+typeset -g _gpw_buffer="" _gpw_archived_status="" _gpw_last_widget=""
+typeset -gi _gpw_archived_enabled=0 _gpw_archived_generation=0
+typeset -gi _gpw_focused=1 _gpw_redraw_pending=0 _gpw_focus_reporting=0
+# A shell started from one whose repository was archived inherits the export.
+unset GIT_PROMPT_WATCHER_ARCHIVED
 
 # Decide cheaply whether git could find a repository from the current directory,
 # so that the common case of no repository anywhere above skips forking git. Any
 # candidate defers to git, which has the final say.
 _gpw_repo_possible() {
+    emulate -L zsh
     # With GIT_DIR set, git uses it without searching the directory tree.
     [[ -n ${GIT_DIR-} ]] && return 0
     # Git searches from the physical directory, so a symlink in $PWD must
@@ -257,147 +59,325 @@ _gpw_repo_possible() {
     done
 }
 
-_check_git_repo_change() {
-    local current_git_dir=""
-    if _gpw_repo_possible; then
-        current_git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null)
+_gpw_chpwd() {
+    emulate -L zsh
+    trap - ZERR
+    # zsh runs chpwd hooks for a cd in a subshell too, where $$ is still the
+    # shell's PID, so the hook would stop the shell's own watcher.
+    (( ZSH_SUBSHELL )) && return 0
+    local git_dir=""
+    _gpw_repo_possible && git_dir=$(command git rev-parse --absolute-git-dir 2>/dev/null)
+    [[ $git_dir == "$_gpw_git_dir" ]] && return 0
+    _gpw_git_dir=$git_dir
+    if [[ -n $git_dir ]]; then
+        _gpw_start
+    else
+        _gpw_stop
     fi
-
-    # Only restart watcher if git directory changed
-    if [[ "$current_git_dir" != "$_git_prompt_current_git_dir" ]]; then
-        _git_prompt_current_git_dir="$current_git_dir"
-        if [[ -n "$current_git_dir" ]]; then
-            _start_git_watcher
-        else
-            _stop_git_watcher
-        fi
-    fi
+    return 0
 }
 
-# Safely reset prompt, avoiding interference with active zle operations
-_safe_reset_prompt() {
-    if zle; then
-        if (( ! _git_prompt_focused )); then
-            _git_prompt_redraw_pending=1
-            return 0
-        fi
-        # Check if we're in the middle of completion, search, or other sensitive operations
-        case "${WIDGET:-}" in
-            expand-or-complete|complete-word|menu-*|*search*|*history*|\
-            fzf-tab-complete|fzf-tab-*|_fzf-tab-*|*fzf*)
-                # Don't interrupt these operations
-                ;;
-            *)
-                # Safe to reset prompt
-                _git_prompt_redraw_pending=0
-                zle reset-prompt
-                ;;
-        esac
+_gpw_archived_wanted() {
+    zstyle -t ':git-prompt-watcher:archived' enabled
+}
+
+# Only a shell with zle has a prompt to redraw.
+_gpw_start() {
+    emulate -L zsh
+    trap - ZERR
+    _gpw_stop
+    [[ -o zle && -n $_gpw_git_dir ]] || return 0
+    _gpw_archived_enabled=0
+    _gpw_archived_wanted && _gpw_archived_enabled=1
+    local fd line data="" chunk
+    local -A st
+    # The helper inherits no user configuration, and none of the shell's own
+    # descriptors as its standard input and error, which would keep the
+    # terminal open. Opening the pipe again through its /dev/fd name makes it
+    # close on exec, so that a program the shell execs, which keeps its PID,
+    # leaves the helper without a reader, and the helper ends.
+    if ! sysopen -r -o cloexec -u fd <(exec ${commands[zsh]:-zsh} -f -- $_gpw_helper $$ \
+            $_gpw_archived_enabled < /dev/null 2> /dev/null); then
+        print -ru2 -- "git-prompt-watcher: cannot start $_gpw_helper"
+        return 0
     fi
+    # A signal that the user traps does not interrupt sysread.
+    while [[ $data != *$'\n'* ]] && sysread -t 5 -i $fd chunk; do
+        data+=$chunk
+    done
+    line=${data%%$'\n'*}
+    if [[ $data != *$'\n'* || $line != "pid "<-> ]]; then
+        exec {fd}<&-
+        print -ru2 -- "git-prompt-watcher: $_gpw_helper did not start"
+        return 0
+    fi
+    zstat -H st -f $fd
+    _gpw_helper_fd=$fd _gpw_helper_id=$st[device]:$st[inode]
+    _gpw_helper_pid=${line#pid } _gpw_buffer=${data#*$'\n'}
+    zle -F -w $fd _gpw_on_output
+    return 0
+}
+
+# Whether the helper's descriptor still refers to its pipe. Code outside the
+# plugin can close it, and its number can then name another file.
+_gpw_fd_ours() {
+    local -A st
+    [[ -n $_gpw_helper_fd ]] && zstat -H st -f $_gpw_helper_fd 2>/dev/null &&
+        [[ $st[device]:$st[inode] == "$_gpw_helper_id" ]]
+}
+
+# zsh does not restart a write that a signal interrupts, so a child that exits
+# while zle draws the prompt loses it to SIGCHLD. The helper is stopped here and
+# reaped before this returns, and its end of the pipe closes as it exits.
+_gpw_stop() {
+    emulate -L zsh
+    trap - ZERR
+    local fd=$_gpw_helper_fd pid=$_gpw_helper_pid data i st
+    local -i ours=0
+    _gpw_fd_ours && ours=1
+    _gpw_helper_fd="" _gpw_helper_id="" _gpw_helper_pid="" _gpw_fswatch_pid="" _gpw_buffer=""
+    _gpw_archived_status="" _gpw_archived_generation=0
+    unset GIT_PROMPT_WATCHER_ARCHIVED
+    [[ -n $fd ]] || return 0
+    if (( ours )); then
+        zle -F $fd 2>/dev/null
+    elif [[ "$(zle -F -L 2>/dev/null)" == *"zle -F -w $fd _gpw_on_output"* ]]; then
+        zle -F $fd 2>/dev/null
+    fi
+    if _gpw_is_child $pid && kill -TERM $pid 2>/dev/null; then
+        for i in {1..20}; do
+            (( ours )) || break
+            sysread -t 0.1 -i $fd -s 65536 data
+            st=$?
+            (( st == 5 || st == 2 )) && break
+        done
+    fi
+    (( ours )) && exec {fd}<&-
+    _gpw_reap $pid
+    return 0
+}
+
+_gpw_is_child() {
+    emulate -L zsh
+    local pid=$1 ppid=""
+    [[ $pid == <-> ]] || return 1
+    if [[ -r /proc/$pid/stat ]]; then
+        # "pid (comm) state ppid ...", where comm may contain spaces or ')'.
+        local stat
+        IFS= read -r stat < /proc/$pid/stat 2>/dev/null
+        stat=${stat##*\) }
+        ppid=${${(s: :)stat}[2]}
+    elif (( $+commands[ps] )); then
+        ppid=$(ps -p $pid -o ppid= 2>/dev/null)
+    fi
+    [[ ${ppid//[[:space:]]/} == $$ ]]
+}
+
+# A child that has closed its descriptors is about to exit, and kill -0 fails
+# once zsh's SIGCHLD handler has reaped it.
+_gpw_reap() {
+    emulate -L zsh
+    local pid=$1
+    local -i i=0
+    [[ $pid == <-> ]] || return 0
+    while kill -0 $pid 2>/dev/null && (( ++i < 100000 )); do :; done
+    return 0
+}
+
+# The fd handler. A widget, unlike a plain handler, can redraw the prompt.
+_gpw_on_output() {
+    emulate -L zsh
+    trap - ZERR
+    # LASTWIDGET names this handler once it has run, so the widget before it is
+    # kept for _gpw_reset_prompt.
+    [[ $LASTWIDGET == _gpw_on_output ]] || _gpw_last_widget=$LASTWIDGET
+    _gpw_read redraw
+    return 0
+}
+
+# Requests made while a command ran are satisfied by the prompt about to be
+# drawn, so they are read here without redrawing.
+_gpw_precmd() {
+    emulate -L zsh
+    trap - ZERR
+    [[ -n $_gpw_helper_fd ]] && _gpw_read
+    # The zstyle applies from the next prompt.
+    if [[ -n $_gpw_git_dir ]]; then
+        local -i wanted=0
+        _gpw_archived_wanted && wanted=1
+        (( wanted != _gpw_archived_enabled )) && _gpw_start
+    fi
+    return 0
+}
+
+_gpw_read() {
+    local mode=${1-} fd=$_gpw_helper_fd data line complete="" rest="" old=${GIT_PROMPT_WATCHER_ARCHIVED-}
+    local -a words messages
+    local -i redraw=0 ended=0 st
+    [[ -n $fd ]] || return 0
+    if ! _gpw_fd_ours; then
+        _gpw_stop
+        return 0
+    fi
+    while :; do
+        sysread -t 0 -i $fd -s 65536 data
+        st=$?
+        if (( st == 0 )); then
+            _gpw_buffer+=$data
+        else
+            # 4 is a timeout, with nothing more to read. Anything else, end of
+            # file or an error, means the helper is gone.
+            (( st == 4 )) || ended=1
+            break
+        fi
+    done
+    # Splitting a long backlog in one step keeps it fast: cutting off a line at a
+    # time, or matching ${_gpw_buffer%$'\n'*}, takes time quadratic in its length.
+    if [[ $_gpw_buffer == *$'\n'* ]]; then
+        rest=${_gpw_buffer##*$'\n'}
+        complete=${_gpw_buffer:0:$(( ${#_gpw_buffer} - ${#rest} ))}
+        _gpw_buffer=$rest
+    fi
+    for line in ${(f)complete}; do
+        words=(${(s: :)line})
+        case ${words[1]-} in
+            redraw) redraw=1 ;;
+            fswatch) _gpw_fswatch_pid=${words[2]-} ;;
+            archived)
+                _gpw_archived_status=${words[2]-} _gpw_archived_generation=${words[3]-0}
+                case $_gpw_archived_status in
+                    archived) export GIT_PROMPT_WATCHER_ARCHIVED=${words[4]-} ;;
+                    # The answer for the same remote is usually unchanged, and
+                    # the marker must not flicker while it is fetched again.
+                    pending)
+                        [[ ${words[4]-} == "${GIT_PROMPT_WATCHER_ARCHIVED-}" ]] ||
+                            unset GIT_PROMPT_WATCHER_ARCHIVED
+                        ;;
+                    *) unset GIT_PROMPT_WATCHER_ARCHIVED ;;
+                esac
+                ;;
+            error) messages+=("git-prompt-watcher: ${line#error }") ;;
+        esac
+    done
+    (( ended )) && _gpw_stop
+    [[ ${GIT_PROMPT_WATCHER_ARCHIVED-} != "$old" ]] && redraw=1
+    # Printed above the prompt, an error stays on the screen, where a redraw
+    # would erase a message shown below it with zle -M.
+    if (( $#messages )); then
+        [[ $mode == redraw ]] && zle -I
+        print -ru2 -l -- $messages
+    fi
+    [[ $mode == redraw ]] && (( redraw )) && _gpw_reset_prompt
+    return 0
+}
+
+# Redraw unless the terminal is not focused, or a completion menu or search is
+# open, which _gpw_last_widget shows.
+_gpw_reset_prompt() {
+    if (( ! _gpw_focused )); then
+        _gpw_redraw_pending=1
+        return 0
+    fi
+    case $_gpw_last_widget in
+        expand-or-complete|complete-word|menu-*|*search*|*history*|\
+        fzf-tab-complete|fzf-tab-*|_fzf-tab-*|*fzf*)
+            ;;
+        *)
+            _gpw_redraw_pending=0
+            zle reset-prompt
+            ;;
+    esac
 }
 
 _gpw_focus_in() {
-    _git_prompt_focused=1
-    if (( _git_prompt_redraw_pending )); then
-        _safe_reset_prompt
+    _gpw_focused=1
+    if (( _gpw_redraw_pending )); then
+        _gpw_redraw_pending=0
+        zle reset-prompt
     fi
 }
 
 _gpw_focus_out() {
-    _git_prompt_focused=0
+    _gpw_focused=0
 }
 
 _gpw_focus_start() {
-    _git_prompt_redraw_pending=0
-    _git_prompt_focus_reporting=1
+    _gpw_redraw_pending=0
+    _gpw_focus_reporting=1
     printf '\e[?1004h'
 }
 
 _gpw_focus_stop() {
-    if (( _git_prompt_focus_reporting )); then
+    if (( _gpw_focus_reporting )); then
         printf '\e[?1004l'
-        _git_prompt_focus_reporting=0
+        _gpw_focus_reporting=0
     fi
 }
 
-# Handle SIGUSR1 to redraw prompt
-TRAPUSR1() {
-    _safe_reset_prompt
-}
-
-# Handle SIGUSR2 to restart the watcher on demand (e.g. an external trigger)
-TRAPUSR2() {
-    _start_git_watcher
-    _safe_reset_prompt
-}
-
-# Stop the watcher on shell exit, then wait for the killed fswatch to be reaped.
-# zsh reaps a disowned child only while it keeps running (its SIGCHLD handler
-# runs between commands); after this hook the shell stops, so without waiting
-# here the process would linger as a zombie. We cannot wait() a disowned PID, so
-# poll until it is gone: kill -0 still succeeds for a zombie, so also stop once
-# the PID is no longer our child (gone, or recycled to an unrelated process) to
-# avoid spinning the full timeout on a recycled PID. On cd/restart the shell
-# keeps running and reaps it, so this wait is only needed at exit, which keeps
-# _stop_git_watcher fast on the interactive path.
-_git_prompt_watcher_exit() {
+_gpw_exit() {
+    # A subshell that exits runs the shell's exit hooks too.
+    (( ZSH_SUBSHELL )) && return 0
     _gpw_focus_stop
-    local pid=$_git_prompt_watcher_pid
-    _stop_git_watcher
-    local i
-    for i in {1..50}; do
-        kill -0 "$pid" 2>/dev/null || break
-        [[ "$(_gpw_ppid_of "$pid")" == "$$" ]] || break
-        sleep 0.02
-    done
+    _gpw_stop
 }
 
-if [[ -o interactive && -t 1 && ${TERM_PROGRAM:-} == (iTerm.app|ghostty) &&
-      -z ${TMUX:-} && -z ${STY:-} ]]; then
-    autoload -Uz add-zle-hook-widget
-    zle -N _gpw_focus_in
-    zle -N _gpw_focus_out
-    () {
+# Undo everything loading the plugin did. Loading it again calls this first.
+git-prompt-watcher_plugin_unload() {
+    emulate -L zsh
+    trap - ZERR
+    _gpw_exit
+    chpwd_functions=(${chpwd_functions:#_gpw_chpwd})
+    precmd_functions=(${precmd_functions:#_gpw_precmd})
+    zshexit_functions=(${zshexit_functions:#_gpw_exit})
+    if (( $+functions[_gpw_focus_in] )) && [[ -o zle ]] && zle -l _gpw_focus_in >/dev/null; then
+        add-zle-hook-widget -d line-init _gpw_focus_start
+        add-zle-hook-widget -d line-finish _gpw_focus_stop
+        add-zle-hook-widget -d isearch-update _gpw_focus_stop
+        add-zle-hook-widget -d isearch-exit _gpw_focus_start
         local keymap
         for keymap in main emacs viins vicmd; do
-            bindkey -M "$keymap" $'\e[I' _gpw_focus_in
-            bindkey -M "$keymap" $'\e[O' _gpw_focus_out
+            bindkey -M $keymap -r $'\e[I' $'\e[O'
         done
-    }
-    # Foreground programs must not receive focus events intended for ZLE.
-    add-zle-hook-widget line-init _gpw_focus_start
-    add-zle-hook-widget line-finish _gpw_focus_stop
-    # Incremental search exits when it receives a user-defined widget's key.
-    add-zle-hook-widget isearch-update _gpw_focus_stop
-    add-zle-hook-widget isearch-exit _gpw_focus_start
+        zle -D _gpw_focus_in _gpw_focus_out _gpw_focus_start _gpw_focus_stop
+    fi
+    [[ -o zle ]] && zle -l _gpw_on_output >/dev/null && zle -D _gpw_on_output
+    unset GIT_PROMPT_WATCHER_ARCHIVED
+    unset -m '_gpw_*'
+    unfunction -m '_gpw_*'
+    unfunction git-prompt-watcher_plugin_unload
+}
+
+if [[ -o zle ]] && zmodload -F zsh/system b:sysread b:sysopen && zmodload -F zsh/stat b:zstat; then
+    zle -N _gpw_on_output
+    if [[ -t 1 && ${TERM_PROGRAM:-} == (iTerm.app|ghostty) && -z ${TMUX:-} && -z ${STY:-} ]]; then
+        autoload -Uz add-zle-hook-widget
+        zle -N _gpw_focus_in
+        zle -N _gpw_focus_out
+        () {
+            local keymap
+            for keymap in main emacs viins vicmd; do
+                bindkey -M $keymap $'\e[I' _gpw_focus_in
+                bindkey -M $keymap $'\e[O' _gpw_focus_out
+            done
+        }
+        # Foreground programs must not receive focus events intended for ZLE.
+        add-zle-hook-widget line-init _gpw_focus_start
+        add-zle-hook-widget line-finish _gpw_focus_stop
+        # Incremental search exits when it receives a user-defined widget's key.
+        add-zle-hook-widget isearch-update _gpw_focus_stop
+        add-zle-hook-widget isearch-exit _gpw_focus_start
+    fi
 fi
 
-# Check for git repo changes when changing directories
-chpwd_functions+=(_check_git_repo_change)
-
-# Initialize on shell startup
-_check_git_repo_change
-
-# Clean up watcher on shell exit and signals
-zshexit_functions+=(_git_prompt_watcher_exit)
+chpwd_functions+=(_gpw_chpwd)
+precmd_functions+=(_gpw_precmd)
+zshexit_functions+=(_gpw_exit)
+_gpw_chpwd
 
 # There are deliberately no traps on the signals that terminate the shell, even
 # though that is the one path where zshexit_functions does not run. zsh reads a
 # zero return from a trap function as "signal handled" and carries on, so a trap
 # added merely to stop the watcher instead makes the shell outlive its terminal.
-# An idle shell still dies, because reading the destroyed tty fails, but one
-# waiting on a foreground job has only SIGHUP to go by, and swallowing that
-# strands it for good, burning a core on the redraw signals its orphaned watcher
-# goes on sending. Nothing restores the default behaviour in that state: not
-# returning 128 plus the signal number as zshmisc suggests, not re-raising the
-# signal with the trap reset, not exiting outright. Trapping SIGTERM is no safer,
-# since it makes a script that sources this plugin survive a kill that would
-# otherwise end it. Dropping it does cost one thing: an interactive shell ignores
-# SIGTERM whether or not this plugin is loaded, so sending one used to stop the
-# watcher of a shell that kept running, and now does nothing. Nothing documents
-# that, and it is not worth leaving every script unkillable to keep.
-#
-# Cleanup after a signal therefore belongs to the reader subprocess, which
-# notices within a second that the shell is gone, kills fswatch and removes the
-# temporary files through its own EXIT trap. Only the normal exit path, where the
-# shell is still around to do the work, cleans up synchronously.
+# Trapping SIGTERM is no safer, since it makes a script that sources this plugin
+# survive a kill that would otherwise end it. The helper notices within a second
+# that the shell is gone, and stops fswatch and cleans up itself.
