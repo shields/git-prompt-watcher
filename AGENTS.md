@@ -50,6 +50,12 @@ just fmt             # Format code
 just check           # Check code compilation
 ```
 
+## Environment and CI
+
+- On Linux the test binary links Homebrew's libgit2, which is outside the loader's default path; the justfile adds Homebrew's `lib` to `LD_LIBRARY_PATH`. Run tests through `just` or `make`; a bare `cargo test` there needs `LD_LIBRARY_PATH="$HOMEBREW_PREFIX/lib"`
+- Linux CI runs `make docker-ci`, which builds `tests/Dockerfile` with Debian's fswatch 1.14 (Homebrew's is newer) and copies in only the files it lists: a new file or directory the plugin loads needs a `COPY` line there. Reproduce a Linux-only CI failure with `make docker-ci`
+- fswatch versions differ in which events they report and under which names, so tests wait for an effect (a redraw, a prompt) and never assert an exact number or order of events
+
 ## Build and Clean
 
 ```bash
