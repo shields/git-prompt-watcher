@@ -18,8 +18,15 @@ builtin cd -- "$directory" || exit 1
 # Waits for the helper to report that fswatch started, the last of its startup
 # work, and fails on an error or when the helper ends first.
 _bench_await_fswatch() {
-    local line
-    while IFS= read -r -t 10 -u $_gpw_helper_fd line; do
+    # Starting the helper can already have read further than its first line.
+    local line pending=$_gpw_buffer
+    while :; do
+        if [[ $pending == *$'\n'* ]]; then
+            line=${pending%%$'\n'*} pending=${pending#*$'\n'}
+        else
+            IFS= read -r -t 10 -u $_gpw_helper_fd line || break
+            line=$pending$line pending=""
+        fi
         case $line in
             fswatch\ *) return 0 ;;
             error\ *)

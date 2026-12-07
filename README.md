@@ -42,15 +42,17 @@ It solves the problem of slow shell prompts in large Git repositories by avoidin
 
 ## How It Works
 
-In an interactive shell, entering a repository starts a small helper process (`libexec/git-prompt-watcher-helper.zsh`, run with `zsh -f`) for that repository. The helper runs `fswatch` on key Git files (`.git/index`, `.git/HEAD`, `.git/refs`), your `.gitignore` files, and the working directory, and writes a line to a pipe for each batch of changes. ZLE watches that pipe and redraws the prompt with `zle reset-prompt` once it is waiting for input. Leaving the repository, or exiting the shell, stops the helper. Non-interactive shells start nothing.
+In an interactive shell, entering a repository starts a small helper process (`libexec/git-prompt-watcher-helper.zsh`, run with `zsh -f`) for that repository. The helper runs `fswatch` on key Git files (`.git/index`, `.git/HEAD`, `.git/refs`), your `.gitignore` files, and the whole working tree, and writes a line to a pipe for each batch of changes. ZLE watches that pipe and redraws the prompt with `zle reset-prompt` once it is waiting for input. Leaving the repository, exiting the shell, or replacing it with `exec`, stops the helper. Non-interactive shells start nothing.
 
-The plugin never signals the shell and defines no traps. If `fswatch` cannot run, the helper reports it once and stops; the next repository you enter starts a new one.
+The plugin never signals the shell and defines no traps. If `fswatch` fails, the helper prints the error once above the prompt and stops; the next repository you enter starts a new one. With job control off (`unsetopt monitor`), Ctrl-C reaches the helper too, which carries on.
 
 In direct iTerm2 and Ghostty sessions, the plugin enables focus reporting while Zsh is editing a command. After a focus-out event, watcher updates wait until focus returns, then redraw once without changing the command being typed. This prevents background prompt updates from triggering iTerm2's new-output indicator. Focus reporting is disabled before running commands, during incremental history search, and on shell exit. Other terminals and sessions inside tmux or GNU Screen retain immediate updates.
 
 Focus reporting supplies changes, not the initial focus state. The plugin initially assumes the terminal is focused, and focus changes while a foreground command is running are not tracked.
 
-For each repository, Git discovers the relevant `.gitignore` files in the checkout and its initialized submodules, including nested submodules. Ignored directories and unrelated nested repositories are skipped, keeping watcher startup from scanning dependency installations and other worktrees stored inside the checkout. When an ignore file changes, the helper rebuilds its filter and restarts `fswatch`.
+For each repository, Git discovers the relevant `.gitignore` files in the checkout and its initialized submodules, including nested submodules. Ignored directories and unrelated nested repositories are skipped, keeping watcher startup from scanning dependency installations and other worktrees stored inside the checkout. `fswatch` does not watch what Git ignores, or Git's object store and logs, and a change only to ignored files does not redraw the prompt. An ignored directory that appears while you work, such as a first `node_modules` or `target`, is excluded by restarting `fswatch`, as is everything when an ignore file changes.
+
+On Linux, `fswatch` uses inotify, which needs a watch for each directory in the working tree that Git does not ignore. A very large checkout can exceed the limit `fs.inotify.max_user_watches` sets for all of a user's programs together.
 
 ## Interface
 

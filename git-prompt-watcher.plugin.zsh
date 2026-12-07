@@ -27,7 +27,7 @@
 (( ${+functions[git-prompt-watcher_plugin_unload]} )) && git-prompt-watcher_plugin_unload
 
 typeset -g _gpw_helper=${${(%):-%x}:A:h}/libexec/git-prompt-watcher-helper.zsh
-typeset -g _gpw_git_dir="" _gpw_helper_fd="" _gpw_helper_pid="" _gpw_fswatch_pid=""
+typeset -g _gpw_git_dir="" _gpw_helper_fd="" _gpw_helper_id="" _gpw_helper_pid="" _gpw_fswatch_pid=""
 typeset -g _gpw_buffer="" _gpw_archived_status="" _gpw_last_widget=""
 typeset -gi _gpw_archived_enabled=0 _gpw_archived_generation=0
 typeset -gi _gpw_focused=1 _gpw_redraw_pending=0 _gpw_focus_reporting=0
@@ -90,11 +90,14 @@ _gpw_start() {
     _gpw_archived_enabled=0
     _gpw_archived_wanted && _gpw_archived_enabled=1
     local fd line data="" chunk
+    local -A st
     # The helper inherits no user configuration, and none of the shell's own
     # descriptors as its standard input and error, which would keep the
-    # terminal open.
-    if ! exec {fd}< <(exec ${commands[zsh]:-zsh} -f -- $_gpw_helper $$ $_gpw_archived_enabled \
-            < /dev/null 2> /dev/null); then
+    # terminal open. Opening the pipe again through its /dev/fd name makes it
+    # close on exec, so that a program the shell execs, which keeps its PID,
+    # leaves the helper without a reader, and the helper ends.
+    if ! sysopen -r -o cloexec -u fd <(exec ${commands[zsh]:-zsh} -f -- $_gpw_helper $$ \
+            $_gpw_archived_enabled < /dev/null 2> /dev/null); then
         print -ru2 -- "git-prompt-watcher: cannot start $_gpw_helper"
         return 0
     fi
@@ -108,9 +111,19 @@ _gpw_start() {
         print -ru2 -- "git-prompt-watcher: $_gpw_helper did not start"
         return 0
     fi
-    _gpw_helper_fd=$fd _gpw_helper_pid=${line#pid } _gpw_buffer=${data#*$'\n'}
+    zstat -H st -f $fd
+    _gpw_helper_fd=$fd _gpw_helper_id=$st[device]:$st[inode]
+    _gpw_helper_pid=${line#pid } _gpw_buffer=${data#*$'\n'}
     zle -F -w $fd _gpw_on_output
     return 0
+}
+
+# Whether the helper's descriptor still refers to its pipe. Code outside the
+# plugin can close it, and its number can then name another file.
+_gpw_fd_ours() {
+    local -A st
+    [[ -n $_gpw_helper_fd ]] && zstat -H st -f $_gpw_helper_fd 2>/dev/null &&
+        [[ $st[device]:$st[inode] == "$_gpw_helper_id" ]]
 }
 
 # zsh does not restart a write that a signal interrupts, so a child that exits
@@ -120,19 +133,26 @@ _gpw_stop() {
     emulate -L zsh
     trap - ZERR
     local fd=$_gpw_helper_fd pid=$_gpw_helper_pid data i st
-    _gpw_helper_fd="" _gpw_helper_pid="" _gpw_fswatch_pid="" _gpw_buffer=""
+    local -i ours=0
+    _gpw_fd_ours && ours=1
+    _gpw_helper_fd="" _gpw_helper_id="" _gpw_helper_pid="" _gpw_fswatch_pid="" _gpw_buffer=""
     _gpw_archived_status="" _gpw_archived_generation=0
     unset GIT_PROMPT_WATCHER_ARCHIVED
     [[ -n $fd ]] || return 0
-    zle -F $fd 2>/dev/null
+    if (( ours )); then
+        zle -F $fd 2>/dev/null
+    elif [[ "$(zle -F -L 2>/dev/null)" == *"zle -F -w $fd _gpw_on_output"* ]]; then
+        zle -F $fd 2>/dev/null
+    fi
     if _gpw_is_child $pid && kill -TERM $pid 2>/dev/null; then
         for i in {1..20}; do
+            (( ours )) || break
             sysread -t 0.1 -i $fd -s 65536 data
             st=$?
             (( st == 5 || st == 2 )) && break
         done
     fi
-    exec {fd}<&-
+    (( ours )) && exec {fd}<&-
     _gpw_reap $pid
     return 0
 }
@@ -192,9 +212,13 @@ _gpw_precmd() {
 
 _gpw_read() {
     local mode=${1-} fd=$_gpw_helper_fd data line complete="" rest="" old=${GIT_PROMPT_WATCHER_ARCHIVED-}
-    local -a words
+    local -a words messages
     local -i redraw=0 ended=0 st
     [[ -n $fd ]] || return 0
+    if ! _gpw_fd_ours; then
+        _gpw_stop
+        return 0
+    fi
     while :; do
         sysread -t 0 -i $fd -s 65536 data
         st=$?
@@ -232,21 +256,19 @@ _gpw_read() {
                     *) unset GIT_PROMPT_WATCHER_ARCHIVED ;;
                 esac
                 ;;
-            error) _gpw_message "${line#error }" $mode ;;
+            error) messages+=("git-prompt-watcher: ${line#error }") ;;
         esac
     done
     (( ended )) && _gpw_stop
     [[ ${GIT_PROMPT_WATCHER_ARCHIVED-} != "$old" ]] && redraw=1
+    # Printed above the prompt, an error stays on the screen, where a redraw
+    # would erase a message shown below it with zle -M.
+    if (( $#messages )); then
+        [[ $mode == redraw ]] && zle -I
+        print -ru2 -l -- $messages
+    fi
     [[ $mode == redraw ]] && (( redraw )) && _gpw_reset_prompt
     return 0
-}
-
-_gpw_message() {
-    if [[ $2 == redraw ]]; then
-        zle -M "git-prompt-watcher: $1"
-    else
-        print -ru2 -- "git-prompt-watcher: $1"
-    fi
 }
 
 # Redraw unless the terminal is not focused, or a completion menu or search is
@@ -325,7 +347,7 @@ git-prompt-watcher_plugin_unload() {
     unfunction git-prompt-watcher_plugin_unload
 }
 
-if [[ -o zle ]] && zmodload -F zsh/system b:sysread; then
+if [[ -o zle ]] && zmodload -F zsh/system b:sysread b:sysopen && zmodload -F zsh/stat b:zstat; then
     zle -N _gpw_on_output
     if [[ -t 1 && ${TERM_PROGRAM:-} == (iTerm.app|ghostty) && -z ${TMUX:-} && -z ${STY:-} ]]; then
         autoload -Uz add-zle-hook-widget
