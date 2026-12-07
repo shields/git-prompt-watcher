@@ -559,6 +559,23 @@ async fn wait_for_watcher_restart(session: &mut OsSession, old: u32) -> Result<u
     }
 }
 
+/// Waits until the shell names a running watcher other than `old`, whatever
+/// the process is called. macOS names a script after its interpreter, so a
+/// stand-in fswatch there runs as `sh`.
+async fn wait_for_stand_in_watcher(session: &mut OsSession, old: u32) -> Result<u32> {
+    let start = tokio::time::Instant::now();
+    loop {
+        let pid = get_watcher_pid(session)?;
+        if pid != 0 && pid != old && process_running(Pid::from_raw(i32::try_from(pid)?))? {
+            return Ok(pid);
+        }
+        if start.elapsed() > PROCESS_POLL_TIMEOUT {
+            return Err(anyhow!("The stand-in fswatch did not start"));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
 /// Helper function to get watcher PID from shell session (backwards compatibility)
 fn get_watcher_pid(session: &mut OsSession) -> Result<u32> {
     session.send_line("echo \"WATCHERPID:$_gpw_fswatch_pid:\"")?;
@@ -5155,7 +5172,7 @@ async fn test_fswatch_queue_overflow_restarts_it_and_redraws() -> Result<()> {
         5,
     )?;
     let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
-    let first = wait_for_fswatch_to_start(&mut child).await?;
+    let first = wait_for_stand_in_watcher(&mut child, 0).await?;
     let helper: i32 = shell_value(&mut child, "$_gpw_helper_pid")?.parse()?;
     let redraws = ctx.temp_dir.path().join("redraws");
     run_quietly(&mut child, &log_redraws(&redraws))?;
@@ -5177,7 +5194,7 @@ async fn test_fswatch_queue_overflow_restarts_it_and_redraws() -> Result<()> {
         process_running(Pid::from_raw(helper))?,
         "The overflow ended the helper"
     );
-    wait_for_watcher_restart(&mut child, first).await?;
+    wait_for_stand_in_watcher(&mut child, first).await?;
     Ok(())
 }
 
@@ -5195,7 +5212,7 @@ async fn test_fswatch_error_is_shown_with_its_message() -> Result<()> {
         3,
     )?;
     let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
-    wait_for_fswatch_to_start(&mut child).await?;
+    wait_for_stand_in_watcher(&mut child, 0).await?;
 
     fs::write(&release, "")?;
     child
