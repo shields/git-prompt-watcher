@@ -1,3 +1,7 @@
+# Homebrew's libgit2 on Linux is outside the loader's default path, so the test
+# binary cannot start without it.
+export LD_LIBRARY_PATH := if os() != "linux" { env("LD_LIBRARY_PATH", "") } else if env("LD_LIBRARY_PATH", "") == "" { env("HOMEBREW_PREFIX", "/home/linuxbrew/.linuxbrew") / "lib" } else { env("HOMEBREW_PREFIX", "/home/linuxbrew/.linuxbrew") / "lib:" + env("LD_LIBRARY_PATH") }
+
 # Default recipe
 default:
   just --list
