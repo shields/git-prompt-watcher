@@ -149,7 +149,7 @@ start_fswatch() {
     # events on one watched file under another's name, so the files' metadata
     # is compared after every batch, whatever names it gave.
     ignore_sigs=()
-    for file in $ignore_files $global $git_dir/info/exclude; do
+    for file in $ignore_files $global $common/info/exclude; do
         file_sig $file
         ignore_sigs[${file:A}]=$REPLY
     done
@@ -166,15 +166,16 @@ start_fswatch() {
     local -a filter=()
     local quoted entry
     local -aU dirs=($git_dir $common)
+    local noise
     for root in $dirs; do
+        noise=$git_noise
+        # A linked worktree's Git directory is inside its repository's
+        # worktrees, none of the rest of which is watched then. An inclusion
+        # would let in the noise of the Git directory too.
+        [[ $root == $common && $git_dir != $common ]] && noise=${git_noise/|worktrees}
         ere_quote $root
-        filter+=("-e ^$REPLY/(modules/.+/)?($git_noise)(/|\$)")
+        filter+=("-e ^$REPLY/(modules/.+/)?($noise)(/|\$)")
     done
-    # A linked worktree's Git directory is inside its repository's worktrees.
-    if [[ $git_dir != $common ]]; then
-        ere_quote $git_dir
-        filter+=("+e ^$REPLY(/|\$)")
-    fi
     if [[ -n $repo_root ]]; then
         ere_quote $repo_root
         quoted=$REPLY
@@ -196,8 +197,19 @@ start_fswatch() {
     # git check-ignore refuses a path in a submodule.
     metadata="(${(j:|:)${(@b)dirs}}${submodules:+|${(j:|:)${(@b)submodules}}})(/*|)"
 
-    local -aU paths=($git_dir/index $git_dir/HEAD $git_dir/refs $git_dir/info/exclude
+    local -aU paths=($git_dir/index $git_dir/HEAD $git_dir/refs $common/info/exclude
         $global_dir)
+    # The work tree's watch covers a Git directory inside it. One outside it, as
+    # in a linked worktree or a submodule, is watched whole, which also covers
+    # the state of a merge, rebase or cherry-pick. A linked worktree shares its
+    # branches and remote-tracking refs, which fetch, push and pack-refs change,
+    # with the main one.
+    if [[ -z $repo_root || $git_dir != $repo_root/* ]]; then
+        paths+=($git_dir)
+    fi
+    if [[ $common != $git_dir ]] && [[ -z $repo_root || $common != $repo_root/* ]]; then
+        paths+=($common/refs $common/packed-refs $common/reftable)
+    fi
     (( archived )) && paths+=($common/config $git_dir/config.worktree $git_dir/reftable)
     # A file that does not exist yet is never reported, so the first write of a
     # per-worktree configuration is only seen through its directory.

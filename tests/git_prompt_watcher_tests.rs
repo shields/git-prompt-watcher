@@ -5245,6 +5245,175 @@ async fn test_new_ignored_directory_is_excluded_from_the_watch() -> Result<()> {
     Ok(())
 }
 
+fn git_in(directory: &Path, args: &[&str]) -> Result<()> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    anyhow::ensure!(status.success(), "git {args:?} failed: {status}");
+    Ok(())
+}
+
+/// Makes the ref changes that fetch, push and pack-refs make, from `repo`, and
+/// waits for each to redraw: a new loose ref, packing it into `packed-refs`,
+/// and deleting it there.
+async fn assert_ref_changes_redraw(
+    child: &mut OsSession,
+    repo: &Path,
+    redraws: &Path,
+) -> Result<()> {
+    let steps: [(&str, &[&str]); 3] = [
+        (
+            "A new ref",
+            &["update-ref", "refs/remotes/origin/gpw", "HEAD"],
+        ),
+        ("pack-refs", &["pack-refs", "--all"]),
+        (
+            "Deleting a packed ref",
+            &["update-ref", "-d", "refs/remotes/origin/gpw"],
+        ),
+    ];
+    for (name, args) in steps {
+        let before = count_lines(redraws)?;
+        git_in(repo, args)?;
+        let start = tokio::time::Instant::now();
+        while count_lines(redraws)? == before {
+            anyhow::ensure!(
+                start.elapsed() < PROCESS_POLL_TIMEOUT,
+                "{name} did not redraw"
+            );
+            read_pending_output(child)?;
+            sleep(POLL_INTERVAL).await;
+        }
+        sleep(WATCHER_RESTART_TIME).await;
+        read_pending_output(child)?;
+    }
+    Ok(())
+}
+
+/// A linked worktree shares its refs and `packed-refs` with the main one, in a
+/// Git directory outside its work tree.
+#[tokio::test]
+async fn test_shared_ref_changes_redraw_in_a_linked_worktree() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    let linked = ctx.temp_dir.path().join("linked");
+    repo.worktree("linked", &linked, None)?;
+    let mut child = ctx.get_zsh_child(Some(&linked), false)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(&mut child, &log_redraws(&redraws))?;
+    change_file_until_logged(&mut child, &linked.join("changed.txt"), &redraws, 1, true).await?;
+    sleep(WATCHER_RESTART_TIME).await;
+    read_pending_output(&mut child)?;
+
+    assert_ref_changes_redraw(&mut child, &ctx.test_repo_path, &redraws).await
+}
+
+/// Git reads `info/exclude` from the Git directory a linked worktree shares
+/// with the main one.
+#[tokio::test]
+async fn test_shared_exclude_change_restarts_fswatch_in_a_linked_worktree() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    let exclude = ctx.test_repo_path.join(".git/info/exclude");
+    fs::create_dir_all(exclude.parent().context("exclude has no parent")?)?;
+    fs::write(&exclude, "")?;
+    let linked = ctx.temp_dir.path().join("linked");
+    repo.worktree("linked", &linked, None)?;
+    let mut child = ctx.get_zsh_child(Some(&linked), false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(&mut child, &log_redraws(&redraws))?;
+    change_file_until_logged(&mut child, &linked.join("changed.txt"), &redraws, 1, true).await?;
+    sleep(WATCHER_RESTART_TIME).await;
+    read_pending_output(&mut child)?;
+
+    fs::write(&exclude, "*.tmp\n")?;
+    wait_for_watcher_restart(&mut child, pid)
+        .await
+        .context("A change to the shared info/exclude did not restart fswatch")?;
+    Ok(())
+}
+
+/// A linked worktree's own Git directory is outside its work tree, and holds
+/// the state of a merge, rebase or cherry-pick, but its logs and the cookie
+/// files that Git's file system monitor daemon makes for each `git status` change
+/// nothing.
+#[tokio::test]
+async fn test_linked_worktree_git_directory_changes() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    let linked = ctx.temp_dir.path().join("linked");
+    repo.worktree("linked", &linked, None)?;
+    let git_dir = ctx.test_repo_path.join(".git/worktrees/linked");
+    let mut child = ctx.get_zsh_child(Some(&linked), false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(&mut child, &log_redraws(&redraws))?;
+    change_file_until_logged(&mut child, &linked.join("changed.txt"), &redraws, 1, true).await?;
+    sleep(WATCHER_RESTART_TIME).await;
+    read_pending_output(&mut child)?;
+
+    let cookies = git_dir.join("fsmonitor--daemon/cookies");
+    fs::create_dir_all(&cookies)?;
+    fs::create_dir_all(git_dir.join("logs"))?;
+    sleep(WATCHER_RESTART_TIME).await;
+    read_pending_output(&mut child)?;
+    assert_no_redraw(&mut child, &redraws, |round| {
+        fs::write(cookies.join(format!("{round}")), "")?;
+        fs::write(git_dir.join("logs/HEAD"), format!("{round}\n"))?;
+        Ok(())
+    })
+    .await?;
+
+    let merge_head = git_dir.join("MERGE_HEAD");
+    for (name, change) in [("Starting", true), ("Ending", false)] {
+        let before = count_lines(&redraws)?;
+        if change {
+            fs::write(&merge_head, "0000000000000000000000000000000000000000\n")?;
+        } else {
+            fs::remove_file(&merge_head)?;
+        }
+        let start = tokio::time::Instant::now();
+        while count_lines(&redraws)? == before {
+            anyhow::ensure!(
+                start.elapsed() < PROCESS_POLL_TIMEOUT,
+                "{name} a merge did not redraw"
+            );
+            read_pending_output(&mut child)?;
+            sleep(POLL_INTERVAL).await;
+        }
+        sleep(WATCHER_RESTART_TIME).await;
+        read_pending_output(&mut child)?;
+    }
+    assert_eq!(get_watcher_pid(&mut child)?, pid);
+    Ok(())
+}
+
+/// A submodule's Git directory is inside the superproject's, outside the
+/// submodule's work tree.
+#[tokio::test]
+async fn test_ref_changes_redraw_in_a_submodule() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let parent = ctx.create_test_repo()?;
+    let source = TestContext::new()?;
+    source.create_test_repo()?;
+    add_local_submodule(&parent, &source.test_repo_path, "sub")?;
+    let module = ctx.test_repo_path.join("sub");
+    let mut child = ctx.get_zsh_child(Some(&module), false)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(&mut child, &log_redraws(&redraws))?;
+    change_file_until_logged(&mut child, &module.join("changed.txt"), &redraws, 1, true).await?;
+    sleep(WATCHER_RESTART_TIME).await;
+    read_pending_output(&mut child)?;
+
+    assert_ref_changes_redraw(&mut child, &module, &redraws).await
+}
+
 /// Directory names reach fswatch as regular expressions, where any character
 /// that is special in one must match itself, and fswatch exits on one it cannot
 /// compile.
