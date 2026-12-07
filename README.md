@@ -42,7 +42,7 @@ It solves the problem of slow shell prompts in large Git repositories by avoidin
 
 ## How It Works
 
-In an interactive shell, entering a repository starts a small helper process (`libexec/git-prompt-watcher-helper.zsh`, run with `zsh -f`) for that repository. The helper runs `fswatch` on key Git files (`.git/index`, `.git/HEAD`, `.git/refs`), your `.gitignore` files, and the whole working tree, and writes a line to a pipe for each batch of changes. ZLE watches that pipe and redraws the prompt with `zle reset-prompt` once it is waiting for input. Leaving the repository, exiting the shell, or replacing it with `exec`, stops the helper. Non-interactive shells start nothing.
+In an interactive shell, entering a repository starts a small helper process (`libexec/git-prompt-watcher-helper.zsh`, run with `zsh -f`) for that repository. The helper runs `fswatch` on key Git files (`.git/index`, `.git/HEAD`, `.git/refs`), your `.gitignore` files and global excludes file, and the whole working tree, and writes a line to a pipe for each batch of changes. ZLE watches that pipe and redraws the prompt with `zle reset-prompt` once it is waiting for input. Leaving the repository, exiting the shell, or replacing it with `exec`, stops the helper. Non-interactive shells start nothing.
 
 The plugin never signals the shell and defines no traps. If `fswatch` fails, the helper prints the error once above the prompt and stops; the next repository you enter starts a new one. With job control off (`unsetopt monitor`), Ctrl-C reaches the helper too, which carries on.
 

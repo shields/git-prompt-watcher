@@ -362,8 +362,12 @@ precmd() { echo "$PROMPT_MARKER" }
             "GPW_USE_STARSHIP",
             if use_starship { "true" } else { "false" },
         );
-        // Isolate Git configuration using XDG_CONFIG_HOME
+        // Isolate Git configuration using XDG_CONFIG_HOME. Git reads ~/.gitconfig
+        // after the XDG file, so the user's own settings, such as
+        // core.excludesFile, would override the tests' unless it is replaced.
         command.env("XDG_CONFIG_HOME", &self.config_home);
+        command.env("GIT_CONFIG_GLOBAL", self.config_home.join("git/config"));
+        command.env("GIT_CONFIG_NOSYSTEM", "1");
         // The terminal running the tests must not turn on focus reporting.
         for key in ["TERM_PROGRAM", "TMUX", "STY"] {
             command.env_remove(key);
@@ -778,15 +782,30 @@ async fn change_until_logged(
     want: usize,
     read_output: bool,
 ) -> Result<String> {
+    change_file_until_logged(
+        child,
+        &ctx.test_repo_path.join("changed.txt"),
+        log,
+        want,
+        read_output,
+    )
+    .await
+}
+
+/// Like `change_until_logged`, changing `file`.
+async fn change_file_until_logged(
+    child: &mut OsSession,
+    file: &Path,
+    log: &Path,
+    want: usize,
+    read_output: bool,
+) -> Result<String> {
     let start = tokio::time::Instant::now();
     let mut writes = 0;
     loop {
         if start.elapsed() >= CHANGE_RETRY_INTERVAL * writes {
             writes += 1;
-            fs::write(
-                ctx.test_repo_path.join("changed.txt"),
-                format!("{writes}\n"),
-            )?;
+            fs::write(file, format!("{writes}\n"))?;
         }
         if read_output {
             read_pending_output(child)?;
@@ -1519,6 +1538,136 @@ async fn test_event_on_unchanged_ignore_file_does_not_restart_fswatch() -> Resul
     // The helper reports a restart before the redraw of the same batch.
     assert_eq!(get_watcher_pid(&mut child)?, pid);
     assert!(is_fswatch_running(pid));
+    Ok(())
+}
+
+/// Git reads `$XDG_CONFIG_HOME/git/ignore` when `core.excludesFile` is unset,
+/// so a change to it rebuilds the filter.
+#[tokio::test]
+async fn test_default_global_excludes_file_is_watched() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let global = ctx.config_home.join("git/ignore");
+    fs::write(&global, "*.tmp\n")?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    assert!(
+        watched_paths(pid)?.contains(&global),
+        "The default global excludes file is not watched"
+    );
+    wait_until_watching(&ctx, &mut child).await?;
+
+    fs::write(&global, "*.tmp\n*.bak\n")?;
+    wait_for_watcher_restart(&mut child, pid)
+        .await
+        .context("A change to the default global excludes file did not restart fswatch")?;
+    Ok(())
+}
+
+/// A default global excludes file that appears after fswatch started is seen
+/// through its directory.
+#[tokio::test]
+async fn test_default_global_excludes_file_created_later_restarts_fswatch() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    wait_until_watching(&ctx, &mut child).await?;
+
+    let global = ctx.config_home.join("git/ignore");
+    fs::write(&global, "*.tmp\n")?;
+    let restarted = wait_for_watcher_restart(&mut child, pid)
+        .await
+        .context("A new default global excludes file did not restart fswatch")?;
+    assert!(watched_paths(restarted)?.contains(&global));
+    Ok(())
+}
+
+/// Only the global excludes file itself rebuilds the filter, not a file in the
+/// work tree that shares its name.
+#[tokio::test]
+async fn test_file_named_like_the_global_excludes_file_does_not_restart_fswatch() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let excludes = ctx.temp_dir.path().join("excludes");
+    fs::create_dir(&excludes)?;
+    let global = excludes.join("my-excludes");
+    fs::write(&global, "*.tmp\n")?;
+    fs::write(
+        ctx.config_home.join("git/config"),
+        format!("[core]\n\texcludesFile = {}\n", global.display()),
+    )?;
+    // Created before the watch starts, so that the only redraw to wait for is
+    // the one for the file.
+    fs::create_dir(ctx.test_repo_path.join("sub"))?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    assert!(watched_paths(pid)?.contains(&global));
+    wait_until_watching(&ctx, &mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+
+    change_file_until_logged(
+        &mut child,
+        &ctx.test_repo_path.join("sub/my-excludes"),
+        &redraws,
+        1,
+        true,
+    )
+    .await?;
+    // The helper reports a restart before the redraw of the same batch.
+    assert_eq!(get_watcher_pid(&mut child)?, pid);
+    Ok(())
+}
+
+/// An empty `core.excludesFile` is a setting, so Git reads no default file.
+#[tokio::test]
+async fn test_empty_excludes_setting_does_not_watch_the_default_file() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let default = ctx.config_home.join("git/ignore");
+    fs::write(&default, "*.tmp\n")?;
+    fs::write(
+        ctx.config_home.join("git/config"),
+        "[core]\n\texcludesFile =\n",
+    )?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    assert!(
+        !watched_paths(pid)?.contains(&default),
+        "The default global excludes file is watched though Git does not read it"
+    );
+    Ok(())
+}
+
+/// The path in `core.excludesFile` reaches fswatch's arguments and filter, where
+/// a newline and pattern characters in it must stay inert.
+#[tokio::test]
+async fn test_malicious_excludes_file_name_is_watched_safely() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let repo = ctx.create_test_repo()?;
+    let excludes = ctx
+        .temp_dir
+        .path()
+        .join("a\n+e ^b[(*.+?{|$(touch injected)`touch injected`");
+    fs::write(&excludes, "*.tmp\n")?;
+    repo.config()?.set_str(
+        "core.excludesFile",
+        excludes.to_str().context("The path is not UTF-8")?,
+    )?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let pid = wait_for_fswatch_to_start(&mut child).await?;
+    assert!(watched_paths(pid)?.contains(&excludes));
+    wait_until_watching(&ctx, &mut child).await?;
+
+    fs::write(&excludes, "*.tmp\n*.bak\n")?;
+    let restarted = wait_for_watcher_restart(&mut child, pid)
+        .await
+        .context("A change to the excludes file did not restart fswatch")?;
+    assert!(is_fswatch_running(restarted));
+    assert!(
+        !ctx.test_repo_path.join("injected").exists(),
+        "The excludes file's name ran a command"
+    );
     Ok(())
 }
 

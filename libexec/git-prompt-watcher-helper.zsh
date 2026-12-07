@@ -29,7 +29,7 @@ typeset fswatch_pid="" gh_pid="" job_pid="" gh_remote="" gh_slug="" sig="" poll=
 typeset line="" real="" chunk="" error=""
 integer run_before=0
 typeset dir="" git_dir="" repo_root="" common="" git_locks="" git_noise="" metadata="" partial=""
-typeset -a ignore_names=() submodules=() tree_paths=() events=()
+typeset -a submodules=() tree_paths=() events=()
 typeset -A cache=() ignore_sigs=()
 
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_SPINNER_DISABLED=1
@@ -135,15 +135,21 @@ start_fswatch() {
             done
         done
     fi
-    # --path expands a leading ~.
-    local global=$(command git config --global --path core.excludesfile 2>/dev/null)
-    [[ -n $global && -f $global ]] && ignore_files+=($global)
+    # --path expands a leading ~. Git reads the default only when the setting is
+    # unset, not when it is empty. A default file that does not exist yet is seen
+    # through its directory, and a configured one at the next batch, since its
+    # directory could be as large as a home directory.
+    local global global_dir=""
+    if ! global=$(command git config --path core.excludesfile 2>/dev/null); then
+        global=${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore
+        [[ ! -e $global && -d ${global:h} ]] && global_dir=${global:h}
+    fi
+    [[ -f $global ]] && ignore_files+=($global)
     # A change to any of these rebuilds the filter. Some fswatch versions report
     # events on one watched file under another's name, so the files' metadata
     # is compared after every batch, whatever names it gave.
-    ignore_names=(.gitignore ${global:+${global:t}})
     ignore_sigs=()
-    for file in $ignore_files $git_dir/info/exclude; do
+    for file in $ignore_files $global $git_dir/info/exclude; do
         file_sig $file
         ignore_sigs[${file:A}]=$REPLY
     done
@@ -190,7 +196,8 @@ start_fswatch() {
     # git check-ignore refuses a path in a submodule.
     metadata="(${(j:|:)${(@b)dirs}}${submodules:+|${(j:|:)${(@b)submodules}}})(/*|)"
 
-    local -a paths=($git_dir/index $git_dir/HEAD $git_dir/refs $git_dir/info/exclude)
+    local -aU paths=($git_dir/index $git_dir/HEAD $git_dir/refs $git_dir/info/exclude
+        $global_dir)
     (( archived )) && paths+=($common/config $git_dir/config.worktree $git_dir/reftable)
     # A file that does not exist yet is never reported, so the first write of a
     # per-worktree configuration is only seen through its directory.
@@ -442,7 +449,7 @@ while (( ! stop )); do
             fi
             real=${line:A}
             [[ $real == ${~git_locks} ]] && continue
-            if (( ${ignore_names[(Ie)${line:t}]} )) && [[ -z ${ignore_sigs[$real]+x} ]]; then
+            if [[ ${line:t} == .gitignore && -z ${ignore_sigs[$real]+x} ]]; then
                 restart=1
             fi
             if [[ -n $repo_root && $line == "$repo_root"/* && $line != ${~metadata} ]] &&
