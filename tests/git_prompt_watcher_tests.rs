@@ -1876,7 +1876,9 @@ async fn test_filter_covers_the_work_tree_when_started_in_a_subdirectory() -> Re
     assert_eq!(directories.len(), 1, "{directories:?}");
     let filter = fs::read_to_string(directories[0].join("filter"))?;
     assert!(
-        filter.lines().any(|line| line == "build/.*"),
+        filter
+            .lines()
+            .any(|line| line.starts_with("-e ^/") && line.ends_with("/test_repo/build(/|$)")),
         "The filter lacks the ignored directory: {filter:?}"
     );
     Ok(())
@@ -2664,6 +2666,21 @@ async fn test_watcher_starts_in_repository_whose_path_contains_a_newline() -> Re
         "Watcher should watch the whole repository root {root:?}, got {watched:?}"
     );
 
+    // The filter holds each path on one line.
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(&mut child, &log_redraws(&redraws))?;
+    let start = tokio::time::Instant::now();
+    let mut writes = 0;
+    while count_lines(&redraws)? == 0 {
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "A change did not redraw the prompt"
+        );
+        writes += 1;
+        fs::write(repo_path.join("changed.txt"), format!("{writes}\n"))?;
+        sleep(CHANGE_RETRY_INTERVAL / 2).await;
+        read_pending_output(&mut child)?;
+    }
     Ok(())
 }
 
@@ -3811,8 +3828,8 @@ async fn test_archived_lookup_skips_non_github_remotes() -> Result<()> {
 
 /// A directory of links to everything on PATH except gh, which GitHub's
 /// Ubuntu runners install in /usr/bin alongside the tools the plugin needs.
-fn path_without_gh(ctx: &TestContext) -> Result<PathBuf> {
-    let dir = ctx.temp_dir.path().join("no-gh-bin");
+fn path_without(ctx: &TestContext, program: &str) -> Result<PathBuf> {
+    let dir = ctx.temp_dir.path().join(format!("no-{program}-bin"));
     fs::create_dir_all(&dir)?;
     let path = format!(
         "/opt/homebrew/bin:{}",
@@ -3825,7 +3842,7 @@ fn path_without_gh(ctx: &TestContext) -> Result<PathBuf> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let link = dir.join(&name);
-            if name != "gh" && !link.exists() && fs::symlink_metadata(&link).is_err() {
+            if name != program && !link.exists() && fs::symlink_metadata(&link).is_err() {
                 symlink(entry.path(), link)?;
             }
         }
@@ -3838,7 +3855,7 @@ async fn test_archived_lookup_silent_without_gh() -> Result<()> {
     let ctx = TestContext::new()?;
     let repo = ctx.create_test_repo()?;
     set_remote(&repo, "origin", "https://github.com/acme/archived.git")?;
-    let bin = path_without_gh(&ctx)?;
+    let bin = path_without(&ctx, "gh")?;
     let prelude = format!(
         "export PATH='{}'\nzstyle ':git-prompt-watcher:archived' enabled yes\n",
         bin.display()
@@ -4679,8 +4696,10 @@ async fn test_shell_reports_a_dead_fswatch_once_and_recovers() -> Result<()> {
 
     signal::kill(Pid::from_raw(i32::try_from(fswatch)?), Signal::SIGKILL)?;
     child
-        .expect(Regex("git-prompt-watcher: fswatch exited"))
-        .context("The shell should show the error")?;
+        .expect(Regex(
+            "git-prompt-watcher: fswatch exited with status \\d+\r?\n",
+        ))
+        .context("The shell should show the error above the prompt")?;
 
     let mut transcript = String::new();
     let start = tokio::time::Instant::now();
@@ -4819,5 +4838,384 @@ async fn test_shell_exit_stops_the_helper_and_fswatch() -> Result<()> {
     wait_for_process_termination(fswatch)
         .await
         .context("fswatch outlived the shell")?;
+    Ok(())
+}
+
+/// With the shell's MONITOR option off, the helper is in the shell's process
+/// group, so Ctrl-C at the prompt or during a command reaches it and fswatch.
+/// fswatch ends on SIGINT even when it is ignored; the helper starts it again.
+#[tokio::test]
+async fn test_ctrl_c_with_monitor_off_leaves_the_watcher_running() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child_with(None, false, &[], "unsetopt monitor\n")?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    let helper: i32 = shell_value(&mut child, "$_gpw_helper_pid")?.parse()?;
+
+    child.send("\x03")?;
+    child.expect(Regex(SHELL_PROMPT))?;
+    let job = start_foreground_job(&mut child)?;
+    child.send("\x03")?;
+    wait_for_shell_exit_reading(&mut child, job).await?;
+    child.expect(Regex(PROMPT_MARKER))?;
+
+    wait_for_fswatch_to_start(&mut child).await?;
+    wait_until_watching(&ctx, &mut child).await?;
+    assert_eq!(
+        shell_value(&mut child, "$_gpw_helper_pid")?,
+        helper.to_string()
+    );
+    assert!(
+        process_running(Pid::from_raw(helper))?,
+        "Ctrl-C ended the helper"
+    );
+    Ok(())
+}
+
+/// `exec` keeps the shell's PID, so the helper cannot tell from it that the
+/// shell is gone. The program the shell execs does not inherit the helper's
+/// pipe, and the helper ends once nothing can read what it writes.
+#[tokio::test]
+async fn test_exec_ends_the_helper_and_fswatch() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let fswatch = wait_for_fswatch_to_start(&mut child).await?;
+    let helper: i32 = shell_value(&mut child, "$_gpw_helper_pid")?.parse()?;
+    let fd = shell_value(&mut child, "$_gpw_helper_fd")?;
+
+    child.send_line("exec zsh -f")?;
+    child.send_line(format!(
+        "[[ -e /dev/fd/{fd} ]] && print -r -- FD''-open || print -r -- FD''-closed"
+    ))?;
+    child.expect(Regex("FD-closed"))?;
+
+    wait_for_shell_exit_reading(&mut child, Pid::from_raw(helper))
+        .await
+        .context("The helper outlived the shell's exec")?;
+    wait_for_process_termination(fswatch)
+        .await
+        .context("fswatch outlived the shell's exec")?;
+    Ok(())
+}
+
+/// Code outside the plugin can close the helper's descriptor and open a file
+/// that gets its number. The plugin stops the helper without reading from or
+/// closing that file, and without an error.
+#[tokio::test]
+async fn test_descriptor_reused_by_another_file_is_left_alone() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let other = ctx.temp_dir.path().join("other");
+    fs::write(&other, "first\nsecond\n")?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let fswatch = wait_for_fswatch_to_start(&mut child).await?;
+    let helper: i32 = shell_value(&mut child, "$_gpw_helper_pid")?.parse()?;
+
+    child.send_line(format!(
+        "fd=$_gpw_helper_fd; exec {{fd}}<&-; held=(); \
+         while exec {{other}}<'{}' && (( other != fd )); do held+=($other); done; \
+         for x in $held; do exec {{x}}<&-; done",
+        other.display()
+    ))?;
+    let output = child.expect(Regex(PROMPT_MARKER))?;
+    let mut transcript = String::from_utf8_lossy(output.before()).into_owned();
+    child.expect(Regex(SHELL_PROMPT))?;
+    assert_eq!(
+        shell_value(&mut child, "$other")?,
+        shell_value(&mut child, "$fd")?,
+        "The file did not get the helper's descriptor"
+    );
+    wait_for_helper_state_cleared(&mut child)
+        .await
+        .context("The shell kept the state of a helper it cannot read")?;
+
+    let line = shell_value_recording(
+        &mut child,
+        "$(read -r -u $other line && print -r -- $line)",
+        &mut transcript,
+    )?;
+    assert_eq!(line, "first", "The plugin read from or closed the file");
+    let handlers = shell_value_recording(&mut child, "$(zle -F -L)", &mut transcript)?;
+    assert_eq!(handlers, "");
+    assert!(
+        !transcript.contains("file descriptor") && !transcript.contains("git-prompt-watcher"),
+        "The plugin complained: {transcript:?}"
+    );
+    let mut system = System::new().context("Failed to initialize process monitoring")?;
+    assert!(
+        has_exited(&mut system, Pid::from_raw(helper))?,
+        "The helper outlived its descriptor"
+    );
+    wait_for_process_termination(fswatch)
+        .await
+        .context("fswatch outlived its helper")?;
+    Ok(())
+}
+
+/// Leaves a shell in a repository whose ignore rules cover `build/` and `*.log`,
+/// with redraws logged to the returned path once fswatch watches the tree.
+async fn ignored_paths_child(ctx: &TestContext) -> Result<(OsSession, PathBuf)> {
+    let _repo = ctx.create_test_repo()?;
+    fs::write(ctx.test_repo_path.join(".gitignore"), "build/\n*.log\n")?;
+    fs::create_dir_all(ctx.test_repo_path.join("build/deep/dir"))?;
+    fs::create_dir_all(ctx.test_repo_path.join("src/nested"))?;
+    let mut child = ctx.get_zsh_child(None, false)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+    wait_until_watching(ctx, &mut child).await?;
+    Ok((child, ctx.temp_dir.path().join("redraws")))
+}
+
+async fn assert_no_redraw(
+    child: &mut OsSession,
+    redraws: &Path,
+    changes: impl Fn(u32) -> Result<()>,
+) -> Result<()> {
+    let before = count_lines(redraws)?;
+    for round in 0..3 {
+        changes(round)?;
+        sleep(Duration::from_millis(150)).await;
+    }
+    // Long enough for fswatch to end the batches and the shell to read them.
+    sleep(CHANGE_RETRY_INTERVAL / 2).await;
+    read_pending_output(child)?;
+    assert_eq!(
+        count_lines(redraws)?,
+        before,
+        "An ignored change redrew the prompt"
+    );
+    Ok(())
+}
+
+/// Changes only to paths that Git ignores leave the status as it was, however
+/// deep they are and whether or not they existed when fswatch started.
+#[tokio::test]
+async fn test_changes_to_ignored_paths_do_not_redraw() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let (mut child, redraws) = ignored_paths_child(&ctx).await?;
+    let root = ctx.test_repo_path.clone();
+
+    assert_no_redraw(&mut child, &redraws, |round| {
+        fs::write(root.join("build/deep/dir/object"), format!("{round}\n"))?;
+        fs::write(root.join("top.log"), format!("{round}\n"))?;
+        fs::write(root.join("src/nested/deep.log"), format!("{round}\n"))?;
+        Ok(())
+    })
+    .await?;
+
+    // Git's FSMonitor daemon makes a cookie file for each git status, which
+    // the prompt runs on every redraw.
+    let objects = root.join(".git/objects/ff");
+    let cookies = root.join(".git/fsmonitor--daemon/cookies");
+    fs::create_dir_all(&objects)?;
+    fs::create_dir_all(&cookies)?;
+    assert_no_redraw(&mut child, &redraws, |round| {
+        fs::write(objects.join(format!("{round:038}")), "")?;
+        let cookie = cookies.join(format!("{round}"));
+        fs::write(&cookie, "")?;
+        fs::remove_file(&cookie)?;
+        Ok(())
+    })
+    .await?;
+
+    change_until_logged(&ctx, &mut child, &redraws, count_lines(&redraws)? + 1, true).await?;
+    Ok(())
+}
+
+/// fswatch watches the whole work tree, not only its top directory, which on
+/// Linux takes -r.
+#[tokio::test]
+async fn test_change_in_a_subdirectory_redraws() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let (mut child, redraws) = ignored_paths_child(&ctx).await?;
+    let before = count_lines(&redraws)?;
+    let file = ctx.test_repo_path.join("src/nested/file.txt");
+
+    let start = tokio::time::Instant::now();
+    let mut writes = 0;
+    while count_lines(&redraws)? == before {
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "A change in a subdirectory was never reported"
+        );
+        writes += 1;
+        fs::write(&file, format!("{writes}\n"))?;
+        sleep(CHANGE_RETRY_INTERVAL / 2).await;
+        read_pending_output(&mut child)?;
+    }
+    Ok(())
+}
+
+/// A directory that Git ignores and that appears while fswatch runs, as a build
+/// or a package manager makes, is excluded by a restart. Nothing is watched
+/// during the restart, so it redraws in case a change went unseen.
+#[tokio::test]
+async fn test_new_ignored_directory_is_excluded_from_the_watch() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let (mut child, redraws) = ignored_paths_child(&ctx).await?;
+    let before = count_lines(&redraws)?;
+    let old = get_watcher_pid(&mut child)?;
+
+    fs::create_dir_all(ctx.test_repo_path.join("build2.log/a/b"))?;
+    // A redraw requested while a command runs waits for the next prompt, so
+    // the shell is left idle.
+    let start = tokio::time::Instant::now();
+    while count_lines(&redraws)? == before {
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "The restart did not redraw"
+        );
+        read_pending_output(&mut child)?;
+        sleep(POLL_INTERVAL).await;
+    }
+    let restarted = wait_for_watcher_restart(&mut child, old).await?;
+    let deep = ctx.test_repo_path.join("build2.log/a/b/file");
+    assert_no_redraw(&mut child, &redraws, |round| {
+        fs::write(&deep, format!("{round}\n"))?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(get_watcher_pid(&mut child)?, restarted);
+    Ok(())
+}
+
+/// Directory names reach fswatch as regular expressions, where any character
+/// that is special in one must match itself, and fswatch exits on one it cannot
+/// compile.
+#[tokio::test]
+async fn test_ignored_directories_named_with_regex_characters() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    fs::write(ctx.test_repo_path.join(".gitignore"), "ign*/\n")?;
+    let names = [
+        "ign(", "ign)", "ign[", "ign]", "ign{", "ign}", "ign\\", "ign|x", "ign+", "ign*", "ign?",
+        "ign^", "ign$", "ign.x",
+    ];
+    for name in names {
+        fs::create_dir_all(ctx.test_repo_path.join(name).join("inner"))?;
+    }
+    let mut child = ctx.get_zsh_child(None, false)?;
+    let fswatch = wait_for_fswatch_to_start(&mut child).await?;
+    wait_until_watching(&ctx, &mut child).await?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    let root = ctx.test_repo_path.clone();
+
+    assert_no_redraw(&mut child, &redraws, |round| {
+        for name in names {
+            fs::write(root.join(name).join("inner/file"), format!("{round}\n"))?;
+        }
+        Ok(())
+    })
+    .await?;
+    assert!(is_fswatch_running(fswatch), "fswatch exited");
+    assert_eq!(get_watcher_pid(&mut child)?, fswatch);
+    Ok(())
+}
+
+/// A stand-in fswatch that waits for `release` on its first run, then prints
+/// `message`, a `printf` format, and exits with `status`; later runs keep
+/// running.
+fn failing_fswatch_prelude(
+    ctx: &TestContext,
+    release: &Path,
+    message: &str,
+    status: u8,
+) -> Result<String> {
+    let first = ctx.temp_dir.path().join("fswatch-first-run");
+    path_stub_prelude(
+        ctx,
+        "failing-fswatch-bin",
+        "fswatch",
+        &format!(
+            "#!/bin/sh\n\
+             if [ ! -e '{first}' ]; then\n\
+             : > '{first}'\n\
+             while [ ! -e '{release}' ]; do sleep 0.05; done\n\
+             printf '{message}\\n' >&2\n\
+             exit {status}\n\
+             fi\n\
+             while :; do sleep 1; done\n",
+            first = first.display(),
+            release = release.display(),
+        ),
+    )
+}
+
+/// After a burst of changes, inotify drops events and fswatch exits. The
+/// helper starts it again, which rescans the tree, and redraws.
+#[tokio::test]
+async fn test_fswatch_queue_overflow_restarts_it_and_redraws() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let release = ctx.temp_dir.path().join("release");
+    let prelude = failing_fswatch_prelude(
+        &ctx,
+        &release,
+        "Unknown error.\\nEvent queue overflow.\\nStatus code: 1",
+        5,
+    )?;
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    let first = wait_for_fswatch_to_start(&mut child).await?;
+    let helper: i32 = shell_value(&mut child, "$_gpw_helper_pid")?.parse()?;
+    let redraws = ctx.temp_dir.path().join("redraws");
+    run_quietly(&mut child, &log_redraws(&redraws))?;
+
+    fs::write(&release, "")?;
+    // A redraw requested while a command runs waits for the next prompt, so
+    // the shell is left idle.
+    let start = tokio::time::Instant::now();
+    while count_lines(&redraws)? == 0 {
+        anyhow::ensure!(
+            start.elapsed() < PROCESS_POLL_TIMEOUT,
+            "The restart did not redraw"
+        );
+        read_pending_output(&mut child)?;
+        sleep(POLL_INTERVAL).await;
+    }
+    // An error would have ended the helper.
+    assert!(
+        process_running(Pid::from_raw(helper))?,
+        "The overflow ended the helper"
+    );
+    wait_for_watcher_restart(&mut child, first).await?;
+    Ok(())
+}
+
+/// Any other exit of fswatch is an error, which the shell shows with what
+/// fswatch said.
+#[tokio::test]
+async fn test_fswatch_error_is_shown_with_its_message() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let release = ctx.temp_dir.path().join("release");
+    let prelude = failing_fswatch_prelude(
+        &ctx,
+        &release,
+        "A warning.\\nSomething broke.\\nStatus code: 3",
+        3,
+    )?;
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    wait_for_fswatch_to_start(&mut child).await?;
+
+    fs::write(&release, "")?;
+    child
+        .expect(Regex(
+            "git-prompt-watcher: fswatch exited with status 3: Something broke\\.\r?\n",
+        ))
+        .context("The shell should show fswatch's error")?;
+    wait_for_helper_state_cleared(&mut child).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_missing_fswatch_is_reported() -> Result<()> {
+    let ctx = TestContext::new()?;
+    let _repo = ctx.create_test_repo()?;
+    let bin = path_without(&ctx, "fswatch")?;
+    let prelude = format!("export PATH='{}'\n", bin.display());
+    let mut child = ctx.get_zsh_child_with(None, false, &[], &prelude)?;
+    child
+        .expect(Regex("git-prompt-watcher: fswatch is not installed"))
+        .context("The shell should say that fswatch is missing")?;
     Ok(())
 }

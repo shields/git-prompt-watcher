@@ -13,28 +13,35 @@
 #
 # Arguments: the shell's PID, then 1 to look up whether the remote is archived.
 # It starts in the shell's working directory, which selects the repository, and
-# runs from the top of the work tree. It ends on SIGTERM, when the shell is gone,
-# or when fswatch exits.
+# runs from the top of the work tree. It ends on SIGTERM, when the shell is gone
+# or has closed its end of the pipe, or when fswatch fails.
 
 emulate zsh
-setopt extended_glob
-zmodload zsh/datetime zsh/system || exit 1
+# An ignored signal stays ignored in command substitutions too.
+setopt extended_glob posix_traps
+zmodload zsh/datetime zsh/system zsh/zselect || exit 1
 zmodload -F zsh/stat b:zstat || exit 1
 zmodload -F zsh/files b:zf_rm || exit 1
 
-integer shell_pid=$1 archived=$2 stop=0 restart=0 generation=0 changed=0
-float next_alive=0
+integer shell_pid=$1 archived=$2 stop=0 restart=0 generation=0 changed=0 st runs=0
+float next_alive=0 fswatch_started=0 revive=0
 typeset fswatch_pid="" gh_pid="" job_pid="" gh_remote="" gh_slug="" sig="" poll=1
-typeset dir="" git_dir="" repo_root="" common="" git_locks=""
-typeset -a ignore_names=()
+typeset line="" real="" chunk="" error=""
+integer run_before=0
+typeset dir="" git_dir="" repo_root="" common="" git_locks="" git_noise="" metadata="" partial=""
+typeset -a ignore_names=() submodules=() tree_paths=() events=()
 typeset -A cache=() ignore_sigs=()
 
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_SPINNER_DISABLED=1
 unset GH_FORCE_TTY CLICOLOR_FORCE GH_DEBUG DEBUG
 
-# A write to a shell that is gone fails, and the helper still cleans up.
-trap '' PIPE
-trap 'stop=1' TERM INT HUP
+# A write to a shell that is gone fails, and the helper still cleans up. Its
+# children keep the default, so that fswatch dies when the helper does.
+trap 'stop=1' PIPE
+# With the shell's MONITOR option off, the helper shares the shell's process
+# group, so the keys that interrupt or suspend a command reach it too.
+trap '' INT QUIT TSTP
+trap 'stop=1' TERM HUP
 
 print -r -- "pid $$" || exit 1
 
@@ -61,11 +68,11 @@ shell_alive() {
     [[ -z $comm || $comm == *zsh* ]]
 }
 
-# Runs a command with its output in $dir/out. The wait ends as soon as a signal
-# arrives, where a command substitution would delay the exit until a slow git
-# call returned.
+# Runs a command with its output in $dir/out and its input from $input, if set.
+# The wait ends as soon as a signal arrives, where a command substitution would
+# delay the exit until a slow git call returned.
 run() {
-    command "$@" < /dev/null > $dir/out 2> /dev/null {ev}>&- &
+    command "$@" < ${input:-/dev/null} > $dir/out 2> /dev/null {ev}>&- &
     job_pid=$!
     wait $job_pid
     if (( stop )); then
@@ -80,6 +87,14 @@ file_sig() {
     local -A meta
     [[ -e $1 ]] && zstat -H meta -F '%s.%N' -- $1 2>/dev/null
     REPLY=${meta[inode]-}:${meta[size]-}:${meta[mtime]-}
+}
+
+# Sets REPLY to a POSIX extended regular expression that matches $1 literally,
+# on one line, as fswatch reads its filter. A ] or } outside a bracket
+# expression needs no escape, and libstdc++ rejects an escaped }.
+ere_quote() {
+    REPLY=${1//(#m)[\\.\[\(\)*+?\{|^\$]/\\$MATCH}
+    REPLY=${REPLY//$'\n'/[^/]}
 }
 
 # Whether any ignore file differs from when fswatch started.
@@ -101,6 +116,7 @@ start_fswatch() {
     # rules, so those are included while Git's pruning of ignored parents stays.
     local -aU ignore_files=() roots=()
     local root file
+    submodules=()
     if [[ -n $repo_root ]]; then
         roots=($repo_root)
         # Registered submodules contribute to the parent repository's status.
@@ -108,7 +124,8 @@ start_fswatch() {
         if [[ -f $repo_root/.gitmodules ]]; then
             run git -C $repo_root submodule foreach --quiet --recursive \
                 'printf "%s\0" "$toplevel/$sm_path"'
-            roots+=(${(0)"$(<$dir/out)"})
+            submodules=(${(0)"$(<$dir/out)"})
+            roots+=($submodules)
         fi
         for root in $roots; do
             run git -C $root ls-files --cached --others --exclude-standard \
@@ -131,15 +148,47 @@ start_fswatch() {
         ignore_sigs[${file:A}]=$REPLY
     done
 
-    # Directories that Git ignores, as fswatch filter patterns. It is built after
-    # the metadata above is recorded, so an ignore file that changes in between is
-    # read here and noticed again by the next batch.
-    run git ls-files --others --ignored --exclude-standard --directory
-    {
-        print -r -- '.git/objects/.*'
-        print -r -- '.git/logs/.*'
-        sed 's|/$|/.*|' $dir/out
-    } > $dir/filter
+    # The fswatch filter excludes what Git ignores and the parts of Git
+    # directories that change without changing the status: objects, logs, Git
+    # LFS's store, the state of other worktrees, and the cookie files that Git's
+    # FSMonitor daemon makes for each git status. inotify then watches no
+    # directory inside them. It is built after the metadata above is recorded,
+    # so an ignore file that changes in between is read here and noticed again
+    # by the next batch. fswatch finds an expression anywhere in a path, so each
+    # is anchored, and it exits on one it cannot compile.
+    run git ls-files --others --ignored --exclude-standard --directory -z
+    local -a filter=()
+    local quoted entry
+    local -aU dirs=($git_dir $common)
+    for root in $dirs; do
+        ere_quote $root
+        filter+=("-e ^$REPLY/(modules/.+/)?($git_noise)(/|\$)")
+    done
+    # A linked worktree's Git directory is inside its repository's worktrees.
+    if [[ $git_dir != $common ]]; then
+        ere_quote $git_dir
+        filter+=("+e ^$REPLY(/|\$)")
+    fi
+    if [[ -n $repo_root ]]; then
+        ere_quote $repo_root
+        quoted=$REPLY
+        # Other repositories inside the work tree, such as submodules with their
+        # own Git directory or unrelated clones.
+        filter+=("-e ^$quoted/.+/\.git/($git_noise)(/|\$)")
+        for entry in ${(0)"$(<$dir/out)"}; do
+            ere_quote ${entry%/}
+            filter+=("-e ^$quoted/$REPLY(/|\$)")
+        done
+    fi
+    # An inclusion wins over any exclusion, and an ignored directory can hold an
+    # ignore file.
+    for file in ${ignore_files:A}; do
+        ere_quote $file
+        filter+=("+e ^$REPLY\$")
+    done
+    print -rl -- $filter > $dir/filter
+    # git check-ignore refuses a path in a submodule.
+    metadata="(${(j:|:)${(@b)dirs}}${submodules:+|${(j:|:)${(@b)submodules}}})(/*|)"
 
     local -a paths=($git_dir/index $git_dir/HEAD $git_dir/refs $git_dir/info/exclude)
     (( archived )) && paths+=($common/config $git_dir/config.worktree $git_dir/reftable)
@@ -152,12 +201,15 @@ start_fswatch() {
     # fswatch 1.14, as in Debian, reports opening and reading a file as an event,
     # so the helper's own reads of HEAD and the configuration would be reported
     # after every batch.
-    local -a events=(Created Updated Removed Renamed OwnerModified AttributeModified
+    local -a kinds=(Created Updated Removed Renamed OwnerModified AttributeModified
         MovedFrom MovedTo)
-    fswatch --batch-marker --filter-from=$dir/filter --latency=0.1 ${events/#/--event=} \
-        -- $paths $ignore_files ${repo_root:-$PWD} \
-        < /dev/null > $dir/events 2> /dev/null {ev}>&- &
-    fswatch_pid=$!
+    # Without -r, inotify reports changes only in the top directory. Its errors
+    # are read in English when it exits.
+    LC_ALL=C fswatch -r --batch-marker --filter-from=$dir/filter --latency=0.1 \
+        ${kinds/#/--event=} -- $paths $ignore_files ${repo_root:-$PWD} \
+        < /dev/null > $dir/events 2> $dir/fswatch.err {ev}>&- &
+    fswatch_pid=$! fswatch_started=$EPOCHREALTIME
+    (( ++runs ))
     emit fswatch $fswatch_pid
 }
 
@@ -171,6 +223,7 @@ stop_fswatch() {
     # again.
     local discarded
     while sysread -t 0 -i $ev -s 65536 discarded; do :; done
+    partial=""
 }
 
 # Archived-remote lookup.
@@ -262,6 +315,41 @@ report() {
     esac
 }
 
+# Ends a batch of changes. A change only to what Git ignores leaves the status
+# as it was, and an ignored directory that has appeared is excluded from the
+# watch by a restart, which keeps inotify from watching every directory a build
+# or a package manager creates in it.
+end_batch() {
+    local -a ignored=()
+    local file
+    if ignore_files_changed; then
+        restart=1 changed=1
+    fi
+    if (( $#tree_paths )); then
+        tree_paths=(${(u)tree_paths})
+        print -rN -- $tree_paths > $dir/paths
+        input=$dir/paths run git check-ignore -z --stdin
+        ignored=(${(0)"$(<$dir/out)"})
+        for file in $ignored; do
+            [[ -d $file ]] && restart=1
+        done
+        (( $#ignored < $#tree_paths )) && changed=1
+        tree_paths=()
+    fi
+    # Nothing is watched while fswatch restarts, and the batches it had queued
+    # are discarded, so a redraw covers any change made meanwhile.
+    (( restart )) && changed=1
+    if (( restart )); then
+        restart=0
+        start_fswatch
+    fi
+    if (( changed )); then
+        changed=0
+        check_archived
+        emit redraw
+    fi
+}
+
 # The shell waits for the helper on every change of directory, and a killed
 # fswatch can take milliseconds to release its watches, so the helper leaves
 # its children to be reaped by whoever inherits them.
@@ -284,6 +372,10 @@ if [[ -r $git_dir/commondir ]]; then
     { common=$(<$git_dir/commondir) } 2>/dev/null
     [[ $common == /* ]] || common=$git_dir/$common
 fi
+# fswatch on macOS reports physical paths, which the filter and the checks of
+# each event compare with these.
+git_dir=${git_dir:A} common=${common:A}
+[[ -n $repo_root ]] && repo_root=${repo_root:A}
 
 if ! dir=$(mktemp -d "${TMPDIR:-/tmp}/gpw.XXXXXX" 2>/dev/null); then
     dir=""
@@ -300,8 +392,14 @@ fi
 # Opened read-write, so that it never reports end of file between fswatch runs.
 exec {ev}<>$dir/events
 
-# The filter lists ignored directories relative to the working directory, and a
-# start directory that is removed later would fail every Git call.
+if (( ! $+commands[fswatch] )); then
+    fail "fswatch is not installed"
+    cleanup
+    exit 1
+fi
+
+# Git lists ignored paths relative to the working directory, and a start
+# directory that is removed later would fail every Git call.
 if [[ -n $repo_root ]] && ! cd -q -- $repo_root; then
     fail "cannot enter $repo_root"
     cleanup
@@ -316,40 +414,78 @@ fi
 # Git creates and removes a lock file for each command that writes, including a
 # prompt's git status refreshing the index. A redraw for one alone would run the
 # prompt's git status again, and that would create the next one.
-git_locks="(${(b)git_dir:A}|${(b)common:A})/*.lock"
+git_locks="(${(b)git_dir}|${(b)common})/*.lock"
+git_noise="objects|logs|lfs|worktrees|fsmonitor--daemon"
 
 start_fswatch
 check_archived
 
 while (( ! stop )); do
     # gh sends no event when it ends.
-    if [[ -n $gh_pid ]]; then poll=0.1; else poll=1; fi
+    if [[ -n $gh_pid ]] || (( revive )); then poll=0.1; else poll=1; fi
     if IFS= read -r -t $poll -u $ev line; then
-        if [[ $line == NoOp ]]; then
-            if (( changed )); then
-                changed=0
-                ignore_files_changed && restart=1
-                if (( restart )); then
-                    restart=0
-                    start_fswatch
-                fi
-                check_archived
-                emit redraw
+        # zsh's read takes a byte at a time from a FIFO, too slow for the burst
+        # of lines a checkout makes, which overflows inotify's queue.
+        events=("$partial$line") partial=""
+        if sysread -t 0 -i $ev -s 65536 chunk; then
+            partial=${chunk##*$'\n'}
+            [[ $chunk == *$'\n'* ]] &&
+                events+=("${(@f)chunk:0:$(( ${#chunk} - ${#partial} - 1 ))}")
+        fi
+        run_before=$runs
+        for line in $events; do
+            if [[ $line == NoOp ]]; then
+                (( changed || $#tree_paths )) && end_batch
+                # A restart discards what the old fswatch reported.
+                (( runs != run_before )) && break
+                continue
             fi
-        elif [[ ${line:A} != ${~git_locks} ]]; then
-            changed=1
-            if (( ${ignore_names[(Ie)${line:t}]} )) && [[ -z ${ignore_sigs[${line:A}]+x} ]]; then
+            real=${line:A}
+            [[ $real == ${~git_locks} ]] && continue
+            if (( ${ignore_names[(Ie)${line:t}]} )) && [[ -z ${ignore_sigs[$real]+x} ]]; then
                 restart=1
             fi
-        fi
+            if [[ -n $repo_root && $line == "$repo_root"/* && $line != ${~metadata} ]] &&
+                (( ! ${+ignore_sigs[$real]} )); then
+                tree_paths+=($line)
+            else
+                changed=1
+            fi
+        done
     fi
     if [[ -n $gh_pid ]] && ! kill -0 $gh_pid 2>/dev/null; then
         finish_lookup
     fi
-    if ! kill -0 $fswatch_pid 2>/dev/null; then
-        fail "fswatch exited"
-    elif (( EPOCHREALTIME >= next_alive )); then
-        shell_alive || stop=1
+    if [[ -n $fswatch_pid ]] && ! kill -0 $fswatch_pid 2>/dev/null; then
+        wait $fswatch_pid 2>/dev/null
+        st=$?
+        fswatch_pid=""
+        { error=$(<$dir/fswatch.err) } 2>/dev/null
+        # fswatch ends cleanly only when a signal asks it to. SIGINT does so even
+        # when ignored, and Ctrl-C sends it here when the helper shares the
+        # shell's process group. It ends when inotify drops events, after a burst
+        # of changes, and a start rescans the tree. It starts again at most once
+        # a second.
+        if (( st == 0 )) || [[ $error == *'Event queue overflow'* ]]; then
+            (( revive = fswatch_started + 1 ))
+        else
+            # The reason comes last, before the status code.
+            error=${${(@)${(f)error}:#Status code:*}[-1]}
+            fail "fswatch exited with status $st${error:+: $error}"
+        fi
+    fi
+    if (( revive && ! stop && EPOCHREALTIME >= revive )); then
+        revive=0
+        start_fswatch
+        check_archived
+        emit redraw
+    fi
+    if (( EPOCHREALTIME >= next_alive )); then
+        # The write end of a pipe selects as readable once no reader is left.
+        # The shell's end closes when it execs another program, keeping its PID.
+        if ! shell_alive || zselect -t 0 -r 1; then
+            stop=1
+        fi
         (( next_alive = EPOCHREALTIME + 1 ))
     fi
 done
