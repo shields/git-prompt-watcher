@@ -29,7 +29,7 @@ typeset fswatch_pid="" gh_pid="" job_pid="" gh_remote="" gh_slug="" sig="" poll=
 typeset line="" real="" chunk="" error=""
 integer run_before=0
 typeset dir="" git_dir="" repo_root="" common="" git_locks="" git_noise="" metadata="" partial=""
-typeset -a submodules=() tree_paths=() events=()
+typeset -a submodules=() tree_paths=() events=() own_group=()
 typeset -A cache=() ignore_sigs=()
 
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 GH_SPINNER_DISABLED=1
@@ -224,7 +224,7 @@ start_fswatch() {
         MovedFrom MovedTo)
     # Without -r, inotify reports changes only in the top directory. Its errors
     # are read in English when it exits.
-    LC_ALL=C fswatch -r --batch-marker --filter-from=$dir/filter --latency=0.1 \
+    LC_ALL=C $own_group fswatch -r --batch-marker --filter-from=$dir/filter --latency=0.1 \
         ${kinds/#/--event=} -- $paths $ignore_files ${repo_root:-$PWD} \
         < /dev/null > $dir/events 2> $dir/fswatch.err {ev}>&- &
     fswatch_pid=$! fswatch_started=$EPOCHREALTIME
@@ -417,6 +417,21 @@ if (( ! $+commands[fswatch] )); then
     exit 1
 fi
 
+# With the shell's MONITOR option off, Ctrl-C reaches the helper's process
+# group. fswatch handles SIGINT even when it is ignored, and on macOS its
+# handler can deadlock with fswatch's own start, leaving it running but
+# reporting nothing, so it runs in a process group of its own. Both commands
+# exec it in place, keeping the PID the helper waits for. macOS has no setsid.
+if (( $+commands[setsid] )); then
+    own_group=(setsid)
+elif (( $+commands[perl] )); then
+    own_group=(perl -e 'setpgrp(0, 0) or die "setpgrp: $!\n"; exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n"')
+else
+    fail "neither setsid nor perl is installed"
+    cleanup
+    exit 1
+fi
+
 # Git lists ignored paths relative to the working directory, and a start
 # directory that is removed later would fail every Git call.
 if [[ -n $repo_root ]] && ! cd -q -- $repo_root; then
@@ -480,11 +495,9 @@ while (( ! stop )); do
         st=$?
         fswatch_pid=""
         { error=$(<$dir/fswatch.err) } 2>/dev/null
-        # fswatch ends cleanly only when a signal asks it to. SIGINT does so even
-        # when ignored, and Ctrl-C sends it here when the helper shares the
-        # shell's process group. It ends when inotify drops events, after a burst
-        # of changes, and a start rescans the tree. It starts again at most once
-        # a second.
+        # fswatch ends cleanly only when a signal asks it to. It ends when
+        # inotify drops events, after a burst of changes, and a start rescans the
+        # tree. It starts again at most once a second.
         if (( st == 0 )) || [[ $error == *'Event queue overflow'* ]]; then
             (( revive = fswatch_started + 1 ))
         else

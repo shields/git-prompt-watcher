@@ -16,6 +16,33 @@ from collections.abc import Generator
 from pathlib import Path
 
 
+def _descendants(pid: int) -> list[int]:
+    found: list[int] = []
+    pending = [pid]
+    while pending:
+        result = subprocess.run(
+            ["pgrep", "-P", str(pending.pop())],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        children = [int(line) for line in result.stdout.split()]
+        found += children
+        pending += children
+    return found
+
+
+def _kill_groups(pid: int) -> None:
+    """SIGKILL the process group of pid and those of its descendants."""
+    groups = {pid}
+    for descendant in _descendants(pid):
+        with contextlib.suppress(ProcessLookupError):
+            groups.add(os.getpgid(descendant))
+    for group in groups:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+
+
 def _drain(master: int, chunks: list[bytes], stop: threading.Event) -> None:
     # Unread terminal output would eventually block the shell.
     while not stop.is_set():
@@ -58,8 +85,9 @@ def run_interactive(
     """Source script with args in an interactive zsh; return its terminal output.
 
     Raises RuntimeError if the shell fails, and subprocess.TimeoutExpired if it
-    runs for longer than timeout seconds. The shell's process group is killed
-    afterwards, which bounds the cleanup of a failed run.
+    runs for longer than timeout seconds. The shell's process group, and the
+    group of its own that the helper gives fswatch, are killed afterwards,
+    which bounds the cleanup of a failed run.
     """
     env = {"TERM": "xterm", **env}
     with _terminal() as (slave, chunks):
@@ -78,9 +106,8 @@ def run_interactive(
         try:
             child.wait(timeout=timeout)
         finally:
-            # This group contains only the benchmark shell and its descendants.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
+            # These groups contain only the benchmark shell and its descendants.
+            _kill_groups(child.pid)
             child.wait()
     output = b"".join(chunks).decode(errors="replace")
     if child.returncode:

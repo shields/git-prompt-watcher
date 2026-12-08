@@ -207,6 +207,8 @@ def main() -> None:
     for tool in ("zsh", "fswatch", "git"):
         if not shutil.which(tool):
             parser.error(f"required executable not found: {tool}")
+    if not (shutil.which("setsid") or shutil.which("perl")):
+        parser.error("required executable not found: setsid or perl")
     plugin = args.plugin.resolve(strict=True)
     helper = plugin.parent / "libexec" / "git-prompt-watcher-helper.zsh"
     if not helper.is_file():
